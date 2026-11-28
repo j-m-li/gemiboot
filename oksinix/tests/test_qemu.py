@@ -582,6 +582,18 @@ def main():
             time.sleep(0.5)
             send_keys_str(sock, "/mnt/T.ELF\n")
             wait_for_serial(serial_log_path, "Hello from Oksinix as+ld!")
+            send_keys_str(sock, "ar rcs /mnt/MYLIB.A /mnt/T.O\n")
+            ar_c_out = wait_for_serial_after(serial_log_path, '[SH] exec="ar rcs /mnt/MYLIB.A /mnt/T.O"', "oksinix:/#")
+            if '[ELF32] Launching Linux i386 binary "/mnt/AR.ELF" in Ring 3' not in ar_c_out or "exited with code 0" not in ar_c_out:
+                raise RuntimeError(f"ar rcs failed:\n{ar_c_out}")
+            send_keys_str(sock, "ar t /mnt/MYLIB.A\n")
+            ar_t_out = wait_for_serial_after(serial_log_path, '[SH] exec="ar t /mnt/MYLIB.A"', "oksinix:/#")
+            if "T.O" not in ar_t_out:
+                raise RuntimeError(f"ar t missing T.O:\n{ar_t_out}")
+            send_keys_str(sock, "ar t /mnt/LIBC.A\n")
+            ar_lc_out = wait_for_serial_after(serial_log_path, '[SH] exec="ar t /mnt/LIBC.A"', "oksinix:/#")
+            if "stdio.o" not in ar_lc_out or "stdlib.o" not in ar_lc_out:
+                raise RuntimeError(f"ar t /mnt/LIBC.A missing members:\n{ar_lc_out}")
             send_keys_str(sock, "prottest\n")
             wait_for_serial(serial_log_path, "Hardware task protection test (Ring 3 / paging / TSS) PASSED.")
             print("[PASS] 7/10 Linux x86 32-bit Ring-3 static (/mnt/LINUX.ELF, /mnt/CC.ELF, /mnt/AS.ELF + /mnt/LD.ELF), dynamic (/mnt/DYN.ELF + LIBTEST.SO + libc.so.6) & 'prottest' verified")

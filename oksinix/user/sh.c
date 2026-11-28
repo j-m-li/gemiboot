@@ -693,7 +693,7 @@ static void sh_execute_line(char *line)
     }
 
     if (sh_strcmp(argv[0], "help") == 0) {
-        sh_puts("Built-in commands: help ls cd pwd cat cp echo stat mkdir mount umount lsusb net telnet memmap acpi keymap ps kill spawn schedtest prottest uname uptime clear vi cc ccia as ld shutdown\n");
+        sh_puts("Built-in commands: help ls cd pwd cat cp echo stat mkdir mount umount lsusb net telnet memmap acpi keymap ps kill spawn schedtest prottest uname uptime clear vi cc ccia as ld ar shutdown\n");
     } else if (sh_strcmp(argv[0], "net") == 0) {
         (void)sys_ctl(OKS_CTL_NET, (uint32_t)argc, (uint32_t)argv, 0U);
     } else if (sh_strcmp(argv[0], "telnet") == 0 || sh_strcmp(argv[0], "/bin/telnet") == 0) {
@@ -839,6 +839,11 @@ static void sh_execute_line(char *line)
         argv[0] = "/mnt/LD.ELF";
         if (sh_run_child("/mnt/LD.ELF", argv, NULL) == 127) {
             sh_puts("ld: /mnt/LD.ELF not found\n");
+        }
+    } else if (sh_strcmp(argv[0], "ar") == 0 || sh_strcmp(argv[0], "/bin/ar") == 0) {
+        argv[0] = "/mnt/AR.ELF";
+        if (sh_run_child("/mnt/AR.ELF", argv, NULL) == 127) {
+            sh_puts("ar: /mnt/AR.ELF not found\n");
         }
     } else if (sh_strcmp(argv[0], "ccia") == 0 || sh_strcmp(argv[0], "/bin/ccia") == 0) {
         argv[0] = "/mnt/CCIA";

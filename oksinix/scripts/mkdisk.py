@@ -56,7 +56,7 @@ def build_fat32_partition(part_sectors, linux_elf_bytes=b"", dyn_elf_bytes=b"",
                           shlib_so_bytes=b"", libc_so_bytes=b"", cc_elf_bytes=b"",
                           vi_elf_bytes=b"", telnet_elf_bytes=b"", sh_elf_bytes=b"",
                           as_elf_bytes=b"", ld_elf_bytes=b"", ccia_elf_bytes=b"",
-                          libc_a_bytes=b""):
+                          libc_a_bytes=b"", ar_elf_bytes=b""):
     part = bytearray(part_sectors * 512)
 
     bytes_per_sec = 512
@@ -144,6 +144,7 @@ def build_fat32_partition(part_sectors, linux_elf_bytes=b"", dyn_elf_bytes=b"",
     ld_start_clus = alloc_chain(ld_elf_bytes)
     ccia_start_clus = alloc_chain(ccia_elf_bytes)
     libca_start_clus = alloc_chain(libc_a_bytes)
+    ar_start_clus = alloc_chain(ar_elf_bytes)
 
     max_data_clus = part_sectors - (rsvd_sec_cnt + num_fats * fat_sz_32) + 2
     if len(fat_entries) > max_data_clus:
@@ -232,6 +233,9 @@ def build_fat32_partition(part_sectors, linux_elf_bytes=b"", dyn_elf_bytes=b"",
     if libc_a_bytes:
         root_dir[dir_pos:dir_pos + 32] = make_dirent_83(b"LIBC    A  ", 0x20, libca_start_clus, len(libc_a_bytes))
         dir_pos += 32
+    if ar_elf_bytes:
+        root_dir[dir_pos:dir_pos + 32] = make_dirent_83(b"AR      ELF", 0x20, ar_start_clus, len(ar_elf_bytes))
+        dir_pos += 32
     part[clus_off(2):clus_off(2) + 512] = root_dir[0:512]
     part[clus_off(3):clus_off(3) + 512] = root_dir[512:1024]
 
@@ -286,6 +290,8 @@ def build_fat32_partition(part_sectors, linux_elf_bytes=b"", dyn_elf_bytes=b"",
         part[clus_off(ccia_start_clus):clus_off(ccia_start_clus) + len(ccia_elf_bytes)] = ccia_elf_bytes
     if libc_a_bytes:
         part[clus_off(libca_start_clus):clus_off(libca_start_clus) + len(libc_a_bytes)] = libc_a_bytes
+    if ar_elf_bytes:
+        part[clus_off(ar_start_clus):clus_off(ar_start_clus) + len(ar_elf_bytes)] = ar_elf_bytes
 
     return part
 
@@ -333,6 +339,7 @@ def main():
     ld_elf_bytes = b""
     ccia_elf_bytes = b""
     libc_a_bytes = b""
+    ar_elf_bytes = b""
     pos_args = []
     idx = 1
     while idx < len(sys.argv):
@@ -343,6 +350,10 @@ def main():
         elif sys.argv[idx] == "--libca" and idx + 1 < len(sys.argv):
             with open(sys.argv[idx + 1], "rb") as f:
                 libc_a_bytes = f.read()
+            idx += 2
+        elif sys.argv[idx] == "--ar" and idx + 1 < len(sys.argv):
+            with open(sys.argv[idx + 1], "rb") as f:
+                ar_elf_bytes = f.read()
             idx += 2
         else:
             pos_args.append(sys.argv[idx])
@@ -386,7 +397,7 @@ def main():
                                        shlib_so_bytes, libc_so_bytes, cc_elf_bytes,
                                        vi_elf_bytes, telnet_elf_bytes, sh_elf_bytes,
                                        as_elf_bytes, ld_elf_bytes, ccia_elf_bytes,
-                                       libc_a_bytes)
+                                       libc_a_bytes, ar_elf_bytes)
 
     image = bytearray(total_size)
     image[0:512] = mbr_data
