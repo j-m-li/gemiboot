@@ -171,6 +171,7 @@ $(DISK_IMG): $(MKDISK) $(MBR_BIN) $(VBR_BIN) $(IOSYS_BIN) $(BOOTIA32_EFI) $(BOOT
 	mcopy ./oksinix/user/vi.elf -i build/gemiboot.img ::vi.elf
 	mcopy ./oksinix/user/ld.elf -i build/gemiboot.img ::ld.elf
 	mcopy ./oksinix/user/as.elf -i build/gemiboot.img ::as.elf
+	mcopy ./oksinix/user/libc.a -i build/gemiboot.img ::libc.a
 	mcopy ./oksinix/user/libc_syscall.S -i build/gemiboot.img ::sys.s
 	mcopy ./oksinix/user/telnet.c -i build/gemiboot.img ::t.c
 	mcopy ./oksinix/user/telnet.elf -i build/gemiboot.img ::telnet.elf
