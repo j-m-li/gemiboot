@@ -5,6 +5,7 @@
  */
 
 #include <string.h>
+#include <libgen.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -208,4 +209,54 @@ char *strdup(const char *s)
     }
     memcpy(copy, s, len + 1U);
     return copy;
+}
+
+char *basename(char *path)
+{
+    static char dot[] = ".";
+    static char slash[] = "/";
+    size_t len;
+    char *p;
+
+    if (path == NULL || path[0] == '\0') {
+        return dot;
+    }
+    len = strlen(path);
+    while (len > 1U && path[len - 1U] == '/') {
+        path[--len] = '\0';
+    }
+    if (len == 1U && path[0] == '/') {
+        return slash;
+    }
+    p = strrchr(path, '/');
+    return (p != NULL) ? (p + 1) : path;
+}
+
+char *dirname(char *path)
+{
+    static char dot[] = ".";
+    static char slash[] = "/";
+    size_t len;
+
+    if (path == NULL || path[0] == '\0') {
+        return dot;
+    }
+    len = strlen(path);
+    while (len > 1U && path[len - 1U] == '/') {
+        path[--len] = '\0';
+    }
+    if (len == 1U && path[0] == '/') {
+        return slash;
+    }
+    while (len > 0U && path[len - 1U] != '/') {
+        len--;
+    }
+    if (len == 0U) {
+        return dot;
+    }
+    while (len > 1U && path[len - 1U] == '/') {
+        len--;
+    }
+    path[len] = '\0';
+    return path;
 }

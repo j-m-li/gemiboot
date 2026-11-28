@@ -327,10 +327,10 @@ def main():
         media2_extra = [
             (b"LCTEST  C  ", libc_test_c),
         ]
-        ar_src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "user", "ar.c")
-        if os.path.isfile(ar_src_path):
-            with open(ar_src_path, "rb") as fp:
-                media2_extra.append((b"AR      C  ", fp.read()))
+        ld_src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "user", "ld.c")
+        if os.path.isfile(ld_src_path):
+            with open(ld_src_path, "rb") as fp:
+                media2_extra.append((b"LD      C  ", fp.read()))
         if ccia_bin_path:
             with open(ccia_bin_path, "rb") as fp:
                 ccia_bytes = fp.read()
@@ -566,14 +566,14 @@ def main():
             lc_out = wait_for_serial_after(serial_log_path, '[SH] exec="/mnt/LCTEST.ELF"', "exited with code 0")
             if "LIBC_LD_OK 10" not in lc_out:
                 raise RuntimeError(f"Expected 'LIBC_LD_OK 10' from /mnt/LCTEST.ELF, got:\n{lc_out}")
-            send_keys_str(sock, "cc /media2/AR.C -o /mnt/AR_CC.ELF\n")
-            cc_ar_out = wait_for_serial_after(serial_log_path, '[SH] exec="cc /media2/AR.C -o /mnt/AR_CC.ELF"', "oksinix:/#", timeout=60.0)
-            if "ccia:" in cc_ar_out or "exited with code 1" in cc_ar_out:
-                raise RuntimeError(f"cc /media2/AR.C failed:\n{cc_ar_out}")
-            send_keys_str(sock, "/mnt/AR_CC.ELF t /mnt/LIBC.A\n")
-            ar_cc_out = wait_for_serial_after(serial_log_path, '[SH] exec="/mnt/AR_CC.ELF t /mnt/LIBC.A"', "oksinix:/#")
-            if "socket.o" not in ar_cc_out or "stdio.o" not in ar_cc_out:
-                raise RuntimeError(f"Expected socket.o & stdio.o from self-compiled /mnt/AR_CC.ELF, got:\n{ar_cc_out}")
+            send_keys_str(sock, "cc /media2/LD.C -o /mnt/LD_CC.ELF\n")
+            cc_ld_out = wait_for_serial_after(serial_log_path, '[SH] exec="cc /media2/LD.C -o /mnt/LD_CC.ELF"', "oksinix:/#", timeout=60.0)
+            if "ccia:" in cc_ld_out or "exited with code 1" in cc_ld_out:
+                raise RuntimeError(f"cc /media2/LD.C failed:\n{cc_ld_out}")
+            send_keys_str(sock, "/mnt/LD_CC.ELF\n")
+            ld_cc_out = wait_for_serial_after(serial_log_path, '[SH] exec="/mnt/LD_CC.ELF"', "oksinix:/#")
+            if "usage: ld" not in ld_cc_out:
+                raise RuntimeError(f"Expected 'usage: ld' from self-compiled /mnt/LD_CC.ELF, got:\n{ld_cc_out}")
             send_keys_str(sock, "as -o /mnt/T.O /mnt/DOCS/HELLO.S\n")
             wait_for_serial(serial_log_path, "[ELF32] Launching Linux i386 binary \"/mnt/AS.ELF\" in Ring 3")
             time.sleep(0.5)

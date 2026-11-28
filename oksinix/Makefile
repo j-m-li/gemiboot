@@ -196,11 +196,8 @@ $(LD_OBJ): user/ld.c
 $(LD_ELF): $(CRT0_OBJ) $(LD_OBJ) $(LIBC_ASM)
 	$(LD) -m elf_i386 -pie --hash-style=sysv --strip-all -nostdlib -o $@ $(CRT0_OBJ) $(LD_OBJ) $(LIBC_ASM)
 
-$(AR_OBJ): user/ar.c
-	$(CC) -m32 -std=c89 -pedantic -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-mmx -mno-sse2 -mno-80387 -msoft-float -fPIC -Os -c $< -o $@
-
-$(AR_ELF): $(CRT0_OBJ) $(AR_OBJ) $(LIBC_ASM)
-	$(LD) -m elf_i386 -pie --hash-style=sysv --strip-all -nostdlib -o $@ $(CRT0_OBJ) $(AR_OBJ) $(LIBC_ASM)
+$(AR_ELF): user/ar.c $(CC_ELF) $(AS_ELF) $(LD_ELF) $(LIBC_A) $(LIBC_HDRS)
+	./$(CC_ELF) -Iuser/include user/ar.c -o $@
 
 $(BOOT_IMG): $(MBR_BIN) $(KERNEL_BIN) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(LIBC_A) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) $(AR_ELF) $(CCIA_FILE) scripts/mkdisk.py
 	python3 scripts/mkdisk.py $(MBR_BIN) $(KERNEL_BIN) $(BOOT_IMG) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) --ar $(AR_ELF) --libca $(LIBC_A) $(CCIA_ARG)
