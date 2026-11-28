@@ -4,6 +4,7 @@
 
 CC      := clang
 LD      := ld.lld
+AR      := ar
 OBJCOPY := objcopy
 QEMU    := qemu-system-i386
 
@@ -11,6 +12,11 @@ CFLAGS  := -m32 -std=c89 -pedantic -Wall -Wextra -Werror \
            -ffreestanding -fno-builtin -fno-stack-protector \
            -fno-pic -fno-pie -mno-sse -mno-mmx -mno-sse2 -mno-80387 -msoft-float \
            -Os -Iinclude
+
+USER_LIBC_CFLAGS := -m32 -std=c89 -pedantic -Wall -Wextra -Werror \
+                    -ffreestanding -fno-builtin -fno-stack-protector \
+                    -mno-sse -mno-mmx -mno-sse2 -fPIC -Os \
+                    -nostdinc -Iuser/include
 
 ASFLAGS := -m32
 
@@ -62,14 +68,27 @@ LINUX_OBJ  := user/linux_hello.o
 LINUX_ELF  := user/linux_hello.elf
 SHLIB_OBJ  := user/libtest.o
 SHLIB_SO   := user/libtest.so
-LIBC_OBJ   := user/libc_stub.o
+LIBC_SRCS  := user/libc/errno.c \
+              user/libc/ctype.c \
+              user/libc/string.c \
+              user/libc/stdlib.c \
+              user/libc/stdio.c \
+              user/libc/unistd.c \
+              user/libc/time.c \
+              user/libc/math.c
+LIBC_OBJS  := $(LIBC_SRCS:.c=.o)
+LIBC_START := user/libc/start.o
+LIBC_CRT0  := user/libc/crt0.o
 LIBC_ASM   := user/libc_syscall.o
+LIBC_A     := user/libc.a
 LIBC_SO    := user/libc.so.6
+LIBC_HDRS  := $(wildcard user/include/*.h user/include/sys/*.h user/libc/*.h)
 DYN_OBJ    := user/linux_dyn.o
 DYN_ELF    := user/linux_dyn.elf
 CRT0_OBJ   := user/crt0.o
 CC_OBJ     := user/cc.o
 CC_ELF     := user/cc.elf
+CC_SRCS    := user/cc.c $(wildcard user/cc/*.c user/cc/*.h)
 VI_OBJ     := user/vi.o
 VI_ELF     := user/vi.elf
 TELNET_OBJ := user/telnet.o
@@ -113,14 +132,21 @@ $(SHLIB_OBJ): user/libtest.c
 $(SHLIB_SO): $(SHLIB_OBJ)
 	$(LD) -m elf_i386 -shared -soname=libtest.so --hash-style=sysv --strip-all -nostdlib -o $@ $<
 
-$(LIBC_OBJ): user/libc_stub.c
-	$(CC) -m32 -std=c89 -pedantic -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-mmx -mno-sse2 -mno-80387 -msoft-float -fPIC -O2 -c $< -o $@
+user/libc/%.o: user/libc/%.c $(LIBC_HDRS)
+	$(CC) $(USER_LIBC_CFLAGS) -c $< -o $@
+
+$(LIBC_CRT0): user/libc/crt0.S
+	$(CC) $(ASFLAGS) -c $< -o $@
 
 $(LIBC_ASM): user/libc_syscall.S
 	$(CC) $(ASFLAGS) -c $< -o $@
 
-$(LIBC_SO): $(LIBC_OBJ) $(LIBC_ASM)
-	$(LD) -m elf_i386 -shared -soname=libc.so.6 --hash-style=sysv --strip-all -nostdlib -o $@ $(LIBC_OBJ) $(LIBC_ASM)
+$(LIBC_A): $(LIBC_OBJS) $(LIBC_START) $(LIBC_ASM)
+	rm -f $@
+	$(AR) rcs $@ $(LIBC_OBJS) $(LIBC_START) $(LIBC_ASM)
+
+$(LIBC_SO): $(LIBC_OBJS) $(LIBC_ASM)
+	$(LD) -m elf_i386 -shared -soname=libc.so.6 --hash-style=sysv --strip-all -nostdlib -o $@ $(LIBC_OBJS) $(LIBC_ASM)
 
 $(DYN_OBJ): user/linux_dyn.c
 	$(CC) -m32 -std=c89 -pedantic -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-mmx -mno-sse2 -mno-80387 -msoft-float -fPIC -O2 -c $< -o $@
@@ -131,11 +157,11 @@ $(DYN_ELF): $(DYN_OBJ) $(SHLIB_SO) $(LIBC_SO)
 $(CRT0_OBJ): user/crt0.S
 	$(CC) $(ASFLAGS) -c $< -o $@
 
-$(CC_OBJ): user/cc.c
-	$(CC) -m32 -std=c89 -pedantic -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-mmx -mno-sse2 -mno-80387 -msoft-float -fPIC -O2 -c $< -o $@
+$(CC_OBJ): $(CC_SRCS) $(LIBC_HDRS)
+	$(CC) $(USER_LIBC_CFLAGS) -Iuser/cc -D__OKSINIX__ -c user/cc.c -o $@
 
-$(CC_ELF): $(CRT0_OBJ) $(CC_OBJ) $(LIBC_ASM)
-	$(LD) -m elf_i386 -pie --hash-style=sysv --strip-all -nostdlib -o $@ $(CRT0_OBJ) $(CC_OBJ) $(LIBC_ASM)
+$(CC_ELF): $(LIBC_CRT0) $(CC_OBJ) $(LIBC_A)
+	$(LD) -m elf_i386 -pie --hash-style=sysv --strip-all -nostdlib -o $@ $(LIBC_CRT0) $(CC_OBJ) $(LIBC_A)
 
 $(VI_OBJ): user/vi.c
 	$(CC) -m32 -std=c89 -pedantic -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-mmx -mno-sse2 -mno-80387 -msoft-float -fPIC -O2 -c $< -o $@
@@ -170,8 +196,8 @@ $(LD_OBJ): user/ld.c
 $(LD_ELF): $(CRT0_OBJ) $(LD_OBJ) $(LIBC_ASM)
 	$(LD) -m elf_i386 -pie --hash-style=sysv --strip-all -nostdlib -o $@ $(CRT0_OBJ) $(LD_OBJ) $(LIBC_ASM)
 
-$(BOOT_IMG): $(MBR_BIN) $(KERNEL_BIN) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) $(CCIA_FILE) scripts/mkdisk.py
-	python3 scripts/mkdisk.py $(MBR_BIN) $(KERNEL_BIN) $(BOOT_IMG) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) $(CCIA_ARG)
+$(BOOT_IMG): $(MBR_BIN) $(KERNEL_BIN) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(LIBC_A) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) $(CCIA_FILE) scripts/mkdisk.py
+	python3 scripts/mkdisk.py $(MBR_BIN) $(KERNEL_BIN) $(BOOT_IMG) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) --libca $(LIBC_A) $(CCIA_ARG)
 
 $(USB_DISK): $(BOOT_IMG)
 	cp $(BOOT_IMG) $(USB_DISK)
@@ -210,4 +236,4 @@ test: $(KERNEL_ELF) $(BOOT_IMG) $(USB_DISK)
 	python3 tests/test_qemu.py $(BOOT_IMG) $(USB_DISK) $(KERNEL_ELF)
 
 clean:
-	rm -f $(OBJS) *.img $(MBR_OBJ) $(MBR_BIN) $(LINUX_OBJ) $(LINUX_ELF) $(SHLIB_OBJ) $(SHLIB_SO) $(LIBC_OBJ) $(LIBC_ASM) $(LIBC_SO) $(DYN_OBJ) $(DYN_ELF) $(CRT0_OBJ) $(CC_OBJ) $(CC_ELF) $(VI_OBJ) $(VI_ELF) $(TELNET_OBJ) $(TELNET_ELF) $(SH_OBJ) $(SH_ELF) $(AS_OBJ) $(AS_ELF) $(LD_OBJ) $(LD_ELF) $(KERNEL_ELF) $(KERNEL_BIN) tests/*.ppm
+	rm -f $(OBJS) *.img $(MBR_OBJ) $(MBR_BIN) $(LINUX_OBJ) $(LINUX_ELF) $(SHLIB_OBJ) $(SHLIB_SO) $(LIBC_OBJS) $(LIBC_START) $(LIBC_CRT0) $(LIBC_ASM) $(LIBC_A) $(LIBC_SO) $(DYN_OBJ) $(DYN_ELF) $(CRT0_OBJ) $(CC_OBJ) $(CC_ELF) $(VI_OBJ) $(VI_ELF) $(TELNET_OBJ) $(TELNET_ELF) $(SH_OBJ) $(SH_ELF) $(AS_OBJ) $(AS_ELF) $(LD_OBJ) $(LD_ELF) $(KERNEL_ELF) $(KERNEL_BIN) tests/*.ppm

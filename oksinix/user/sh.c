@@ -826,18 +826,9 @@ static void sh_execute_line(char *line)
             sh_puts("vi: /mnt/VI.ELF not found\n");
         }
     } else if (sh_strcmp(argv[0], "cc") == 0 || sh_strcmp(argv[0], "/bin/cc") == 0) {
-        char path[SH_MAX_PATH];
-        char *cc_argv[3];
-        if (argc > 1) {
-            make_abs_path(argv[1], path, sizeof(path));
-            cc_argv[0] = "/mnt/CC.ELF";
-            cc_argv[1] = path;
-            cc_argv[2] = NULL;
-            if (sh_run_child("/mnt/CC.ELF", cc_argv, NULL) == 127) {
-                sh_puts("cc: /mnt/CC.ELF not found\n");
-            }
-        } else {
-            sh_puts("usage: cc <file.c>\n");
+        argv[0] = "/mnt/CC.ELF";
+        if (sh_run_child("/mnt/CC.ELF", argv, NULL) == 127) {
+            sh_puts("cc: /mnt/CC.ELF not found\n");
         }
     } else if (sh_strcmp(argv[0], "as") == 0 || sh_strcmp(argv[0], "/bin/as") == 0) {
         argv[0] = "/mnt/AS.ELF";

@@ -67,13 +67,13 @@ extern s32_t __oksinix_int80(u32_t nr, u32_t a1, u32_t a2, u32_t a3, u32_t a4, u
 #define SEC_COUNT   4
 
 /* Buffer limits (kept well within Ring-3 3.7 MiB static-PIE window) */
-#define MAX_SRC_SIZE   262144U
-#define MAX_SEC_SIZE   98304U
-#define MAX_SYMS       2048
+#define MAX_SRC_SIZE   786432U
+#define MAX_SEC_SIZE   196608U
+#define MAX_SYMS       4096
 #define MAX_SYM_NAME   48
-#define MAX_RELS       2048
+#define MAX_RELS       8192
 #define MAX_NUM_LABELS 512
-#define MAX_OUT_SIZE   262144U
+#define MAX_OUT_SIZE   393216U
 
 struct elf32_ehdr {
     u8_t  e_ident[16];

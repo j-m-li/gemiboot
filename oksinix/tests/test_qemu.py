@@ -102,7 +102,7 @@ def make_fat32_usb_image(out_path, label11, fname83, content_bytes, mbr_banner=N
     num_fats = 2
     if extra_files:
         used_clus = sum(max(1, (len(data) + 511) // 512) for _, data in all_files)
-        data_clus = max(128, used_clus + 256)
+        data_clus = max(128, used_clus + 512)
         fat_sz = max(4, ((data_clus + 3) * 4 + 511) // 512)
         part_secs = rsvd_sec + num_fats * fat_sz + data_clus
         total_sectors = part_lba + part_secs
@@ -310,7 +310,27 @@ def main():
         usb_disk4_path = os.path.join(tmpdir, "usb_disk4_test.img")
 
         ccia_bin_path = find_ccia_binary(tmpdir)
-        media2_extra = []
+        libc_test_c = (
+            b"extern int printf(const char *fmt, ...);\n"
+            b"extern void *malloc(unsigned int n);\n"
+            b"extern void free(void *p);\n"
+            b"extern char *strcpy(char *dst, const char *src);\n"
+            b"extern unsigned int strlen(const char *s);\n"
+            b"int main(void) {\n"
+            b"    char *p = (char *)malloc(32);\n"
+            b"    strcpy(p, \"LIBC_LD_OK\");\n"
+            b"    printf(\"%s %u\\n\", p, strlen(p));\n"
+            b"    free(p);\n"
+            b"    return 0;\n"
+            b"}\n"
+        )
+        media2_extra = [
+            (b"LCTEST  C  ", libc_test_c),
+        ]
+        telnet_src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "user", "telnet.c")
+        if os.path.isfile(telnet_src_path):
+            with open(telnet_src_path, "rb") as fp:
+                media2_extra.append((b"T       C  ", fp.read()))
         if ccia_bin_path:
             with open(ccia_bin_path, "rb") as fp:
                 ccia_bytes = fp.read()
@@ -326,10 +346,10 @@ def main():
                 b"    return add(VAL, s[0] == 'h' ? 1 : 0);\n"
                 b"}\n"
             )
-            media2_extra = [
+            media2_extra.extend([
                 (b"CCIA       ", ccia_bytes),
                 (b"CCIA    C  ", ccia_test_c),
-            ]
+            ])
 
         # Copy usb_disk.img into temporary test working copy so writes don't dirty repo image
         shutil.copyfile(base_disk_path, usb_disk_path)
@@ -526,9 +546,34 @@ def main():
             wait_for_serial(serial_log_path, "at 0x01500000")
             wait_for_serial(serial_log_path, "[DYN] PT_INTERP \"/lib/ld-linux.so.2\" loaded at 0x01600000")
             wait_for_serial(serial_log_path, "[LINUX-DYN] Shared library LIBTEST.SO + libc.so.6 + PT_INTERP PASSED!")
-            send_keys_str(sock, "cc /mnt/HELLO.C\n")
-            wait_for_serial(serial_log_path, "[ELF32] Launching Linux i386 binary \"/mnt/CC.ELF\" in Ring 3")
-            wait_for_serial(serial_log_path, "int main() {return 0;}")
+            send_keys_str(sock, "cc -v\n")
+            cc_v_out = wait_for_serial_after(serial_log_path, '[SH] exec="cc -v"', "exited with code 0")
+            if '[ELF32] Launching Linux i386 binary "/mnt/CC.ELF" in Ring 3' not in cc_v_out or "ccia-i386 version" not in cc_v_out:
+                raise RuntimeError(f"Unexpected output from cc -v:\n{cc_v_out}")
+            send_keys_str(sock, "cc -E /mnt/HELLO.C\n")
+            wait_for_serial_after(serial_log_path, '[SH] exec="cc -E /mnt/HELLO.C"', "int main ( ) { return 0 ; }")
+            send_keys_str(sock, "cc /mnt/HELLO.C -o /mnt/CCRUN.ELF\n")
+            cc_h_out = wait_for_serial_after(serial_log_path, '[SH] exec="cc /mnt/HELLO.C -o /mnt/CCRUN.ELF"', "oksinix:/#")
+            if "ccia:" in cc_h_out or "exited with code 1" in cc_h_out:
+                raise RuntimeError(f"cc /mnt/HELLO.C failed:\n{cc_h_out}")
+            send_keys_str(sock, "/mnt/CCRUN.ELF\n")
+            wait_for_serial_after(serial_log_path, '[SH] exec="/mnt/CCRUN.ELF"', "exited with code 0")
+            send_keys_str(sock, "cc /media2/LCTEST.C -o /mnt/LCTEST.ELF\n")
+            cc_lc_out = wait_for_serial_after(serial_log_path, '[SH] exec="cc /media2/LCTEST.C -o /mnt/LCTEST.ELF"', "oksinix:/#")
+            if "ccia:" in cc_lc_out or "exited with code 1" in cc_lc_out:
+                raise RuntimeError(f"cc /media2/LCTEST.C failed:\n{cc_lc_out}")
+            send_keys_str(sock, "/mnt/LCTEST.ELF\n")
+            lc_out = wait_for_serial_after(serial_log_path, '[SH] exec="/mnt/LCTEST.ELF"', "exited with code 0")
+            if "LIBC_LD_OK 10" not in lc_out:
+                raise RuntimeError(f"Expected 'LIBC_LD_OK 10' from /mnt/LCTEST.ELF, got:\n{lc_out}")
+            send_keys_str(sock, "cc /media2/T.C -o /mnt/T_CC.ELF\n")
+            cc_t_out = wait_for_serial_after(serial_log_path, '[SH] exec="cc /media2/T.C -o /mnt/T_CC.ELF"', "oksinix:/#", timeout=60.0)
+            if "ccia:" in cc_t_out or "exited with code 1" in cc_t_out:
+                raise RuntimeError(f"cc /media2/T.C failed:\n{cc_t_out}")
+            send_keys_str(sock, "/mnt/T_CC.ELF\n")
+            wait_for_serial_after(serial_log_path, '[SH] exec="/mnt/T_CC.ELF"', "telnet> ")
+            send_keys_str(sock, "quit\n")
+            wait_for_serial_after(serial_log_path, '[SH] exec="/mnt/T_CC.ELF"', "oksinix:/#")
             send_keys_str(sock, "as -o /mnt/T.O /mnt/DOCS/HELLO.S\n")
             wait_for_serial(serial_log_path, "[ELF32] Launching Linux i386 binary \"/mnt/AS.ELF\" in Ring 3")
             time.sleep(0.5)

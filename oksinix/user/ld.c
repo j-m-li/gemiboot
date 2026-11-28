@@ -59,13 +59,16 @@ extern s32_t __oksinix_int80(u32_t nr, u32_t a1, u32_t a2, u32_t a3, u32_t a4, u
 #define R_386_GOTPC  10U
 #define R_386_GOT32X 43U
 
-#define MAX_OBJS       16
-#define MAX_OBJ_BYTES  131072U
-#define MAX_SECS_PER   24
+#define MAX_OBJS       32
+#define MAX_OBJ_BYTES  196608U
+#define MAX_SECS_PER   32
 #define MAX_GSYMS      2048
 #define MAX_REL32      2048
 #define MAX_OUT_BYTES  262144U
 #define MAX_SYM_NAME   64
+#define MAX_AR_BYTES   131072U
+#define MAX_AR_MEMBERS 64
+#define MAX_LIB_DIRS   8
 
 struct elf32_ehdr {
     u8_t  e_ident[16];
@@ -149,6 +152,10 @@ static u8_t            obj_pool[MAX_OBJ_BYTES * 2U];
 static u32_t           obj_pool_used = 0U;
 static struct obj_info objs[MAX_OBJS];
 static int             num_objs = 0;
+
+static u8_t            ar_buf[MAX_AR_BYTES];
+static const char     *lib_dirs[MAX_LIB_DIRS];
+static int             num_lib_dirs = 0;
 
 static struct gsym     gsyms[MAX_GSYMS];
 static int             num_gsyms = 0;
@@ -282,11 +289,11 @@ static int add_gsym(const char *name, u32_t vaddr, int is_abs, int is_weak)
     return idx;
 }
 
-static int load_object(const char *path)
+static int objects_define_sym(const char *target);
+
+static int load_object_mem(const char *path, const u8_t *data, u32_t sz)
 {
-    int fd;
     u32_t start = align_up(obj_pool_used, 4U);
-    u32_t sz = 0U;
     struct obj_info *o;
     struct elf32_ehdr eh;
     u16_t i;
@@ -295,30 +302,18 @@ static int load_object(const char *path)
         ld_puts("ld: too many input objects\n");
         return -1;
     }
-
-    fd = sys_open(path, O_RDONLY, 0U);
-    if (fd < 0) {
-        ld_puts("ld: cannot open input file: ");
-        ld_puts(path);
-        ld_puts("\n");
-        return -1;
-    }
-
-    while (start + sz < (u32_t)sizeof(obj_pool)) {
-        s32_t n = sys_read(fd, &obj_pool[start + sz], (u32_t)sizeof(obj_pool) - (start + sz));
-        if (n <= 0) break;
-        sz += (u32_t)n;
-    }
-    (void)sys_close(fd);
-
     if (sz < (u32_t)sizeof(struct elf32_ehdr)) {
         ld_puts("ld: truncated ELF file: ");
         ld_puts(path);
         ld_puts("\n");
         return -1;
     }
+    if (start + sz > (u32_t)sizeof(obj_pool)) {
+        ld_puts("ld: input object pool full\n");
+        return -1;
+    }
 
-    u_memcpy(&eh, &obj_pool[start], (u32_t)sizeof(eh));
+    u_memcpy(&eh, data, (u32_t)sizeof(eh));
     if (eh.e_ident[0] != 0x7FU || eh.e_ident[1] != (u8_t)'E' ||
         eh.e_ident[2] != (u8_t)'L' || eh.e_ident[3] != (u8_t)'F' ||
         eh.e_ident[4] != 1U || eh.e_type != ET_REL || eh.e_machine != EM_386) {
@@ -333,6 +328,8 @@ static int load_object(const char *path)
         ld_puts("\n");
         return -1;
     }
+
+    u_memcpy(&obj_pool[start], data, sz);
 
     o = &objs[num_objs++];
     u_memset(o, 0, (u32_t)sizeof(*o));
@@ -365,6 +362,256 @@ static int load_object(const char *path)
         }
     }
     return 0;
+}
+
+static int objects_need_sym(const char *name, const char *entry_name)
+{
+    int oi;
+    if (u_strcmp(name, "_GLOBAL_OFFSET_TABLE_") == 0) {
+        return 0;
+    }
+    if (objects_define_sym(name)) {
+        return 0;
+    }
+    if (u_strcmp(entry_name, "_start") == 0 &&
+        u_strcmp(name, "__libc_start_oksinix") == 0 &&
+        !objects_define_sym("_start") && objects_define_sym("main")) {
+        return 1;
+    }
+    for (oi = 0; oi < num_objs; oi++) {
+        const struct obj_info *o = &objs[oi];
+        const struct elf32_shdr *st_sh;
+        const struct elf32_shdr *str_sh;
+        const struct elf32_sym *syms;
+        const char *strs;
+        u32_t nsyms, si;
+        if (o->symtab_sec < 0 || o->strtab_sec < 0) continue;
+        st_sh  = obj_shdr(o, (u32_t)o->symtab_sec);
+        str_sh = obj_shdr(o, (u32_t)o->strtab_sec);
+        syms   = (const struct elf32_sym *)(const void *)&obj_pool[o->file_off + st_sh->sh_offset];
+        strs   = (const char *)&obj_pool[o->file_off + str_sh->sh_offset];
+        nsyms  = st_sh->sh_size / (u32_t)sizeof(struct elf32_sym);
+        for (si = 1U; si < nsyms; si++) {
+            u8_t bind = (u8_t)(syms[si].st_info >> 4);
+            if ((bind == STB_GLOBAL || bind == STB_WEAK) && syms[si].st_shndx == SHN_UNDEF) {
+                if (u_strcmp(&strs[syms[si].st_name], name) == 0) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int member_satisfies_undef(const u8_t *mdata, u32_t msz, const char *entry_name)
+{
+    struct elf32_ehdr eh;
+    u16_t i;
+    int symtab_sec = -1;
+    int strtab_sec = -1;
+    const struct elf32_shdr *shdrs;
+    const struct elf32_sym *syms;
+    const char *strs;
+    u32_t nsyms, si;
+
+    if (msz < (u32_t)sizeof(struct elf32_ehdr)) return 0;
+    u_memcpy(&eh, mdata, (u32_t)sizeof(eh));
+    if (eh.e_ident[0] != 0x7FU || eh.e_ident[1] != (u8_t)'E' ||
+        eh.e_ident[2] != (u8_t)'L' || eh.e_ident[3] != (u8_t)'F' ||
+        eh.e_ident[4] != 1U || eh.e_type != ET_REL || eh.e_machine != EM_386) {
+        return 0;
+    }
+    if (eh.e_shoff + (u32_t)eh.e_shnum * (u32_t)sizeof(struct elf32_shdr) > msz) {
+        return 0;
+    }
+    shdrs = (const struct elf32_shdr *)(const void *)&mdata[eh.e_shoff];
+    for (i = 0U; i < eh.e_shnum; i++) {
+        if (shdrs[i].sh_type == SHT_SYMTAB) {
+            symtab_sec = (int)i;
+            strtab_sec = (int)shdrs[i].sh_link;
+            break;
+        }
+    }
+    if (symtab_sec < 0 || strtab_sec < 0 || (u16_t)strtab_sec >= eh.e_shnum) {
+        return 0;
+    }
+    syms  = (const struct elf32_sym *)(const void *)&mdata[shdrs[symtab_sec].sh_offset];
+    strs  = (const char *)&mdata[shdrs[strtab_sec].sh_offset];
+    nsyms = shdrs[symtab_sec].sh_size / (u32_t)sizeof(struct elf32_sym);
+    for (si = 1U; si < nsyms; si++) {
+        u8_t bind = (u8_t)(syms[si].st_info >> 4);
+        if ((bind == STB_GLOBAL || bind == STB_WEAK) && syms[si].st_shndx != SHN_UNDEF) {
+            const char *sname = &strs[syms[si].st_name];
+            if (sname[0] != '\0' && objects_need_sym(sname, entry_name)) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static u32_t parse_ar_dec(const u8_t *p, int len)
+{
+    u32_t v = 0U;
+    int i;
+    for (i = 0; i < len; i++) {
+        if (p[i] >= (u8_t)'0' && p[i] <= (u8_t)'9') {
+            v = v * 10U + (u32_t)(p[i] - (u8_t)'0');
+        } else if (p[i] == (u8_t)' ') {
+            if (v != 0U) break;
+        } else {
+            break;
+        }
+    }
+    return v;
+}
+
+struct ar_member {
+    u32_t off;
+    u32_t size;
+    int   loaded;
+};
+
+static int load_archive_mem(const char *path, const u8_t *buf, u32_t sz, const char *entry_name)
+{
+    struct ar_member members[MAX_AR_MEMBERS];
+    int n_mem = 0;
+    u32_t pos = 8U;
+    int changed;
+
+    while (pos + 60U <= sz && n_mem < MAX_AR_MEMBERS) {
+        const u8_t *hdr = &buf[pos];
+        u32_t msz;
+        u32_t data_off;
+        if (hdr[58] != (u8_t)'`' || hdr[59] != (u8_t)'\n') {
+            break;
+        }
+        msz = parse_ar_dec(&hdr[48], 10);
+        data_off = pos + 60U;
+        if (data_off + msz > sz) {
+            break;
+        }
+        /* Skip ar symbol table "/" and extended filename table "//" */
+        if (!(hdr[0] == (u8_t)'/' && (hdr[1] == (u8_t)' ' || hdr[1] == (u8_t)'/'))) {
+            if (msz >= 4U && buf[data_off] == 0x7FU && buf[data_off + 1U] == (u8_t)'E' &&
+                buf[data_off + 2U] == (u8_t)'L' && buf[data_off + 3U] == (u8_t)'F') {
+                members[n_mem].off    = data_off;
+                members[n_mem].size   = msz;
+                members[n_mem].loaded = 0;
+                n_mem++;
+            }
+        }
+        pos = data_off + msz;
+        if ((pos & 1U) != 0U) {
+            pos++;
+        }
+    }
+
+    do {
+        int mi;
+        changed = 0;
+        for (mi = 0; mi < n_mem; mi++) {
+            if (members[mi].loaded) continue;
+            if (member_satisfies_undef(&buf[members[mi].off], members[mi].size, entry_name)) {
+                if (load_object_mem(path, &buf[members[mi].off], members[mi].size) < 0) {
+                    return -1;
+                }
+                members[mi].loaded = 1;
+                changed = 1;
+            }
+        }
+    } while (changed);
+
+    return 0;
+}
+
+static int load_object(const char *path, const char *entry_name)
+{
+    int fd;
+    u32_t sz = 0U;
+
+    fd = sys_open(path, O_RDONLY, 0U);
+    if (fd < 0) {
+        ld_puts("ld: cannot open input file: ");
+        ld_puts(path);
+        ld_puts("\n");
+        return -1;
+    }
+
+    while (sz < (u32_t)sizeof(ar_buf)) {
+        s32_t n = sys_read(fd, &ar_buf[sz], (u32_t)sizeof(ar_buf) - sz);
+        if (n <= 0) break;
+        sz += (u32_t)n;
+    }
+    (void)sys_close(fd);
+
+    if (sz >= 8U && ar_buf[0] == (u8_t)'!' && ar_buf[1] == (u8_t)'<' &&
+        ar_buf[2] == (u8_t)'a' && ar_buf[3] == (u8_t)'r' &&
+        ar_buf[4] == (u8_t)'c' && ar_buf[5] == (u8_t)'h' &&
+        ar_buf[6] == (u8_t)'>' && ar_buf[7] == (u8_t)'\n') {
+        return load_archive_mem(path, ar_buf, sz, entry_name);
+    }
+
+    return load_object_mem(path, ar_buf, sz);
+}
+
+static int try_open_lib(const char *dir, const char *name, int upper, const char *entry_name)
+{
+    char path[256];
+    u32_t pos = 0U;
+    u32_t dlen = u_strlen(dir);
+    u32_t nlen = u_strlen(name);
+    u32_t i;
+    int fd;
+
+    if (dlen + nlen + 10U >= (u32_t)sizeof(path)) return -1;
+    if (dlen > 0U) {
+        u_memcpy(&path[pos], dir, dlen);
+        pos += dlen;
+        if (path[pos - 1U] != '/') path[pos++] = '/';
+    }
+    if (upper) {
+        path[pos++] = 'L'; path[pos++] = 'I'; path[pos++] = 'B';
+        for (i = 0U; i < nlen; i++) {
+            char ch = name[i];
+            if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
+            path[pos++] = ch;
+        }
+        path[pos++] = '.'; path[pos++] = 'A';
+    } else {
+        path[pos++] = 'l'; path[pos++] = 'i'; path[pos++] = 'b';
+        u_memcpy(&path[pos], name, nlen);
+        pos += nlen;
+        path[pos++] = '.'; path[pos++] = 'a';
+    }
+    path[pos] = '\0';
+
+    fd = sys_open(path, O_RDONLY, 0U);
+    if (fd < 0) return -1;
+    (void)sys_close(fd);
+    return load_object(path, entry_name);
+}
+
+static int load_library(const char *name, const char *entry_name)
+{
+    static const char *const def_dirs[5] = { ".", "/mnt", "/lib", "/usr/lib", "user" };
+    int i;
+    for (i = 0; i < num_lib_dirs; i++) {
+        if (try_open_lib(lib_dirs[i], name, 0, entry_name) == 0) return 0;
+        if (try_open_lib(lib_dirs[i], name, 1, entry_name) == 0) return 0;
+    }
+    for (i = 0; i < 5; i++) {
+        if (try_open_lib(def_dirs[i], name, 0, entry_name) == 0) return 0;
+        if (try_open_lib(def_dirs[i], name, 1, entry_name) == 0) return 0;
+    }
+    /* libm is built into Oksinix libc.a */
+    if (u_strcmp(name, "m") == 0) {
+        return 0;
+    }
+    ld_puts("ld: cannot find -l");
+    ld_puts(name);
+    ld_puts("\n");
+    return -1;
 }
 
 /* Count total R_386_32 + R_386_GOT32 relocations across all input objects */
@@ -501,32 +748,36 @@ static void emit_reloc_stub(u32_t stub_off, u32_t table_off, u32_t n_rel, u32_t 
     write_u32_le(&p[37], (u32_t)jmp_rel);
 }
 
-/* Emit 25-byte automatic _start -> main(argc, argv) -> SYS_exit_group trampoline
- * when linking C object files directly without a separate crt0.o:
+/* Emit 30-byte automatic _start -> target(argc, argv, envp) -> SYS_exit_group
+ * trampoline when linking C object files directly without a separate crt0.o:
  *   movl 0(%esp), %eax       ; argc
  *   leal 4(%esp), %ecx       ; argv
+ *   leal 8(%esp,%eax,4), %edx; envp
  *   xorl %ebp, %ebp
+ *   pushl %edx
  *   pushl %ecx
  *   pushl %eax
- *   call main
+ *   call target              ; __libc_start_oksinix (if libc.a linked) or main
  *   movl %eax, %ebx
  *   movl $252, %eax          ; SYS_exit_group
  *   int $0x80
  */
-static void emit_main_trampoline(u32_t tramp_off, u32_t main_vaddr)
+static void emit_main_trampoline(u32_t tramp_off, u32_t target_vaddr)
 {
     u8_t *p = &out_img[tramp_off];
-    s32_t call_rel = (s32_t)main_vaddr - (s32_t)(tramp_off + 16U);
+    s32_t call_rel = (s32_t)target_vaddr - (s32_t)(tramp_off + 21U);
 
     p[0]  = 0x8BU; p[1]  = 0x04U; p[2]  = 0x24U;
     p[3]  = 0x8DU; p[4]  = 0x4CU; p[5]  = 0x24U; p[6]  = 0x04U;
-    p[7]  = 0x31U; p[8]  = 0xEDU;
-    p[9]  = 0x51U;
-    p[10] = 0x50U;
-    p[11] = 0xE8U; write_u32_le(&p[12], (u32_t)call_rel);
-    p[16] = 0x89U; p[17] = 0xC3U;
-    p[18] = 0xB8U; write_u32_le(&p[19], 252U);
-    p[23] = 0xCDU; p[24] = 0x80U;
+    p[7]  = 0x8DU; p[8]  = 0x54U; p[9]  = 0x84U; p[10] = 0x08U;
+    p[11] = 0x31U; p[12] = 0xEDU;
+    p[13] = 0x52U;
+    p[14] = 0x51U;
+    p[15] = 0x50U;
+    p[16] = 0xE8U; write_u32_le(&p[17], (u32_t)call_rel);
+    p[21] = 0x89U; p[22] = 0xC3U;
+    p[23] = 0xB8U; write_u32_le(&p[24], 252U);
+    p[28] = 0xCDU; p[29] = 0x80U;
 }
 
 static int objects_define_sym(const char *target)
@@ -586,17 +837,26 @@ int main(int argc, char **argv)
             entry_name = argv[++i];
         } else if (u_strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
             i++; /* accept -m elf_i386 */
+        } else if (u_strcmp(argv[i], "-L") == 0 && i + 1 < argc) {
+            if (num_lib_dirs < MAX_LIB_DIRS) lib_dirs[num_lib_dirs++] = argv[++i];
+            else i++;
+        } else if (argv[i][0] == '-' && argv[i][1] == 'L' && argv[i][2] != '\0') {
+            if (num_lib_dirs < MAX_LIB_DIRS) lib_dirs[num_lib_dirs++] = &argv[i][2];
+        } else if (u_strcmp(argv[i], "-l") == 0 && i + 1 < argc) {
+            if (load_library(argv[++i], entry_name) < 0) return 1;
+        } else if (argv[i][0] == '-' && argv[i][1] == 'l' && argv[i][2] != '\0') {
+            if (load_library(&argv[i][2], entry_name) < 0) return 1;
         } else if (argv[i][0] == '-') {
             /* accept standard flags like -static, -pie, -nostdlib */
         } else {
-            if (load_object(argv[i]) < 0) {
+            if (load_object(argv[i], entry_name) < 0) {
                 return 1;
             }
         }
     }
 
     if (num_objs == 0) {
-        ld_puts("usage: ld [-o out] [-e entry] <file1.o> [file2.o ...]\n");
+        ld_puts("usage: ld [-o out] [-e entry] [-L dir] [-l lib] <file1.o> [file2.o|lib.a ...]\n");
         return 1;
     }
 
@@ -608,12 +868,12 @@ int main(int argc, char **argv)
     need_stub = (max_r32 + max_got > 0U) ? 1U : 0U;
     cursor = need_stub ? align_up(stub_off + 41U, 16U) : stub_off;
 
-    /* If default entry "_start" is not defined but "main" is, synthesize a 25-byte CRT0 trampoline */
+    /* If default entry "_start" is not defined but "main" is, synthesize a 30-byte CRT0 trampoline */
     if (u_strcmp(entry_name, "_start") == 0 &&
         !objects_define_sym("_start") && objects_define_sym("main")) {
         use_main_tramp = 1U;
         main_tramp_off = cursor;
-        cursor = align_up(main_tramp_off + 25U, 16U);
+        cursor = align_up(main_tramp_off + 30U, 16U);
     }
 
     /* 1. Assign virtual addresses & copy PROGBITS sections in order: .text, .rodata, .data */
@@ -795,7 +1055,10 @@ int main(int argc, char **argv)
     /* 5. Locate entry point */
     entry_sym = find_gsym(entry_name);
     if (entry_sym < 0 && u_strcmp(entry_name, "_start") == 0) {
-        entry_sym = find_gsym("main");
+        entry_sym = find_gsym("__libc_start_oksinix");
+        if (entry_sym < 0) {
+            entry_sym = find_gsym("main");
+        }
     }
     if (entry_sym < 0 || !gsyms[entry_sym].defined) {
         ld_puts("ld: entry symbol not found: ");

@@ -141,16 +141,12 @@ static uint32_t linux_phys_base = 0x01000000U;
 #define LINUX_STACK_TOP      (linux_phys_base + 0x007F0000U)
 #define LINUX_STACK_SIZE     0x00020000U
 
-/* Multi-level snapshot slots in upper 8 MiB of Linux physical window (+8 MiB .. +16 MiB):
- * 4 independent 2 MiB slots allow nested fork() + execve() (e.g. Ring-3 /bin/sh -> LINUX.ELF -> clone). */
-#define SNAP_MAX_SLOTS       4
-#define SNAP_SLOT_STRIDE     0x00200000U /* 2 MiB per slot */
-#define SNAP_IMAGE_MAX       0x00160000U /* 1408 KiB max image+brk per snapshot */
-#define SNAP_MMAP_MAX        0x00080000U /* 512 KiB max mmap per snapshot */
-#define SNAP_SLOT_BASE(s)    (linux_phys_base + 0x00800000U + (uint32_t)(s) * SNAP_SLOT_STRIDE)
-#define SNAP_IMAGE_ADDR(s)   (SNAP_SLOT_BASE(s) + 0x000000U)
-#define SNAP_MMAP_ADDR(s)    (SNAP_SLOT_BASE(s) + 0x160000U)
-#define SNAP_STACK_ADDR(s)   (SNAP_SLOT_BASE(s) + 0x1E0000U)
+/* Dynamic LIFO snapshot arena in upper 8 MiB of Linux physical window (+8 MiB .. +16 MiB):
+ * Each fork() allocates only the exact parent image+brk + mmap + stack bytes needed, allowing
+ * large processes (e.g. Ring-3 /bin/sh -> CC.ELF compiling large files -> AS.ELF / LD.ELF)
+ * to fork cleanly without hitting a fixed per-slot cap. */
+#define SNAP_ARENA_BASE      (linux_phys_base + 0x00800000U)
+#define SNAP_ARENA_SIZE      0x00800000U /* 8 MiB total snapshot arena */
 
 struct elf32_ehdr {
     uint8_t  e_ident[16];
@@ -373,7 +369,9 @@ struct linux_proc {
     int                    pid;
     int                    ppid;
     int                    exit_code;
-    int                    snap_slot;
+    bool_t                 has_snap;
+    uint32_t               snap_off;
+    uint32_t               snap_len;
     bool_t                 is_cloned_child;
     uint32_t               load_low;
     uint32_t               brk_start;
@@ -403,7 +401,7 @@ static void proc_apply_tls(const struct linux_proc *proc)
 }
 
 static struct linux_proc proc_table[MAX_PROCS];
-static bool_t            snap_slot_used[SNAP_MAX_SLOTS];
+static uint32_t          snap_arena_used = 0U;
 static int               cur_proc_idx = -1;
 static int               next_pid = 100;
 static uint32_t          saved_host_esp = 0;
@@ -1006,7 +1004,7 @@ void syscall_init(void)
     linux_phys_base = acpi_find_usable_ram(0x01000000U, 0x01000000U, 0x00100000U);
 
     memset(proc_table, 0, sizeof(proc_table));
-    memset(snap_slot_used, 0, sizeof(snap_slot_used));
+    snap_arena_used = 0U;
     cur_proc_idx = -1;
 
     kprintf("[SYSCALL] Linux i386 ELF32 & int 0x80 ABI initialized (flat physical RAM: 0x%08x - 0x%08x via ACPI mmap)\n",
@@ -1370,7 +1368,9 @@ int linux_elf_execve(const char *path, int argc, char **argv, char **envp)
     proc->state           = PROC_RUNNING;
     proc->pid             = next_pid++;
     proc->ppid            = 1; /* /bin/init */
-    proc->snap_slot       = -1;
+    proc->has_snap        = FALSE;
+    proc->snap_off        = 0U;
+    proc->snap_len        = 0U;
     proc->is_cloned_child = FALSE;
     proc->cwd[0]          = '/';
     proc->cwd[1]          = '\0';
@@ -1405,7 +1405,7 @@ int linux_elf_execve(const char *path, int argc, char **argv, char **envp)
     }
 
     cur_proc_idx = idx;
-    memset(snap_slot_used, 0, sizeof(snap_slot_used));
+    snap_arena_used = 0U;
     kprintf("[ELF32] Launching Linux i386 binary \"%s\" in Ring 3 (PID %d, entry=0x%08x, esp=0x%08x, cr3=0x%08x)\n",
             path, proc->pid, entry, user_esp, (uint32_t)(uintptr_t)elf_pgdir);
 
@@ -1438,9 +1438,13 @@ static void handle_process_exit(int exit_code)
     proc = &proc_table[cur_proc_idx];
     kprintf("[SYSCALL] Process PID %d exited with code %d\n", proc->pid, exit_code);
     net_close_pid_sockets(proc->pid);
-    if (proc->snap_slot >= 0 && proc->snap_slot < SNAP_MAX_SLOTS) {
-        snap_slot_used[proc->snap_slot] = FALSE;
-        proc->snap_slot = -1;
+    if (proc->has_snap) {
+        if (proc->snap_off + proc->snap_len == snap_arena_used) {
+            snap_arena_used = proc->snap_off;
+        }
+        proc->has_snap = FALSE;
+        proc->snap_off = 0U;
+        proc->snap_len = 0U;
     }
 
     if (proc->is_cloned_child) {
@@ -1457,28 +1461,32 @@ static void handle_process_exit(int exit_code)
 
         if (parent_idx >= 0) {
             struct linux_proc *parent = &proc_table[parent_idx];
-            int slot = parent->snap_slot;
 
-            if (slot >= 0 && slot < SNAP_MAX_SLOTS) {
+            if (parent->has_snap) {
+                uint32_t snap_base = SNAP_ARENA_BASE + parent->snap_off;
                 cur_proc_idx = parent_idx;
 
                 /* Restore parent's code/data/brk, mmap, and Ring-3 stack safely from Ring-0 exec_kstack */
                 if (parent->saved_image_len > 0) {
                     memcpy((void *)(uintptr_t)parent->load_low,
-                           (const void *)(uintptr_t)SNAP_IMAGE_ADDR(slot),
+                           (const void *)(uintptr_t)snap_base,
                            parent->saved_image_len);
                 }
                 if (parent->saved_mmap_len > 0) {
                     memcpy((void *)(uintptr_t)LINUX_MMAP_BASE,
-                           (const void *)(uintptr_t)SNAP_MMAP_ADDR(slot),
+                           (const void *)(uintptr_t)(snap_base + parent->saved_image_len),
                            parent->saved_mmap_len);
                 }
                 memcpy((void *)(uintptr_t)LINUX_STACK_BOTTOM,
-                       (const void *)(uintptr_t)SNAP_STACK_ADDR(slot),
+                       (const void *)(uintptr_t)(snap_base + parent->saved_image_len + parent->saved_mmap_len),
                        LINUX_STACK_SIZE);
 
-                snap_slot_used[slot] = FALSE;
-                parent->snap_slot    = -1;
+                if (parent->snap_off + parent->snap_len == snap_arena_used) {
+                    snap_arena_used = parent->snap_off;
+                }
+                parent->has_snap = FALSE;
+                parent->snap_off = 0U;
+                parent->snap_len = 0U;
 
                 /* Resume parent in Ring 3 with eax = child_pid */
                 proc_apply_tls(parent);
@@ -1502,7 +1510,7 @@ static void handle_process_exit(int exit_code)
     }
     net_close_all_user_sockets();
     memset(proc_table, 0, sizeof(proc_table));
-    memset(snap_slot_used, 0, sizeof(snap_slot_used));
+    snap_arena_used = 0U;
     cur_proc_idx = -1;
     sched_preempt_enable();
     linux_return_to_host(saved_host_esp, exit_code);
@@ -1600,7 +1608,8 @@ static int32_t do_mmap(struct linux_proc *proc, uint32_t addr, uint32_t len,
 static int32_t do_clone(struct linux_proc *parent, struct isr_regs *regs, uint32_t child_stack)
 {
     int child_idx = -1;
-    int slot = -1;
+    uint32_t snap_need;
+    uint32_t snap_base;
     int i;
     struct linux_proc *child;
 
@@ -1612,13 +1621,7 @@ static int32_t do_clone(struct linux_proc *parent, struct isr_regs *regs, uint32
             break;
         }
     }
-    for (i = 0; i < SNAP_MAX_SLOTS; i++) {
-        if (!snap_slot_used[i]) {
-            slot = i;
-            break;
-        }
-    }
-    if (child_idx < 0 || slot < 0) {
+    if (child_idx < 0) {
         sched_preempt_enable();
         return -LINUX_ENOMEM;
     }
@@ -1626,30 +1629,36 @@ static int32_t do_clone(struct linux_proc *parent, struct isr_regs *regs, uint32
     /* Snapshot parent's load+brk region, mmap region, user stack, and Ring-3 trapframe */
     parent->saved_image_len = parent->brk_cur - parent->load_low;
     parent->saved_mmap_len  = parent->mmap_cur - LINUX_MMAP_BASE;
+    snap_need = (parent->saved_image_len + parent->saved_mmap_len + LINUX_STACK_SIZE + 15U) & ~15U;
     if ((regs->cs & 3U) != 3U ||
         regs->user_esp < LINUX_STACK_BOTTOM + 4096U ||
-        regs->user_esp > LINUX_STACK_TOP ||
-        parent->saved_image_len > SNAP_IMAGE_MAX ||
-        parent->saved_mmap_len > SNAP_MMAP_MAX) {
+        regs->user_esp > LINUX_STACK_TOP) {
         sched_preempt_enable();
         return -LINUX_EFAULT;
     }
+    if (snap_need < LINUX_STACK_SIZE || snap_arena_used + snap_need > SNAP_ARENA_SIZE) {
+        sched_preempt_enable();
+        return -LINUX_ENOMEM;
+    }
 
-    snap_slot_used[slot] = TRUE;
-    parent->snap_slot    = slot;
-    parent->saved_regs   = *regs;
+    parent->has_snap   = TRUE;
+    parent->snap_off   = snap_arena_used;
+    parent->snap_len   = snap_need;
+    snap_arena_used   += snap_need;
+    parent->saved_regs = *regs;
+    snap_base          = SNAP_ARENA_BASE + parent->snap_off;
 
     if (parent->saved_image_len > 0) {
-        memcpy((void *)(uintptr_t)SNAP_IMAGE_ADDR(slot),
+        memcpy((void *)(uintptr_t)snap_base,
                (const void *)(uintptr_t)parent->load_low,
                parent->saved_image_len);
     }
     if (parent->saved_mmap_len > 0) {
-        memcpy((void *)(uintptr_t)SNAP_MMAP_ADDR(slot),
+        memcpy((void *)(uintptr_t)(snap_base + parent->saved_image_len),
                (const void *)(uintptr_t)LINUX_MMAP_BASE,
                parent->saved_mmap_len);
     }
-    memcpy((void *)(uintptr_t)SNAP_STACK_ADDR(slot),
+    memcpy((void *)(uintptr_t)(snap_base + parent->saved_image_len + parent->saved_mmap_len),
            (const void *)(uintptr_t)LINUX_STACK_BOTTOM,
            LINUX_STACK_SIZE);
 
@@ -1659,7 +1668,9 @@ static int32_t do_clone(struct linux_proc *parent, struct isr_regs *regs, uint32
     child->pid             = next_pid++;
     child->ppid            = parent->pid;
     child->exit_code       = 0;
-    child->snap_slot       = -1;
+    child->has_snap        = FALSE;
+    child->snap_off        = 0U;
+    child->snap_len        = 0U;
     child->is_cloned_child = TRUE;
 
     cur_proc_idx = child_idx;
