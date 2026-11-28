@@ -56,6 +56,7 @@ extern int __oksinix_int80(unsigned int nr,
 #define __NR_truncate      92U
 #define __NR_ftruncate     93U
 #define __NR_fchmod        94U
+#define __NR_socketcall    102U
 #define __NR_fsync         118U
 #define __NR_fchdir        133U
 #define __NR_fdatasync     148U

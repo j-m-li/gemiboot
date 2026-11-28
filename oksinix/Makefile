@@ -74,6 +74,7 @@ LIBC_SRCS  := user/libc/errno.c \
               user/libc/stdlib.c \
               user/libc/stdio.c \
               user/libc/unistd.c \
+              user/libc/socket.c \
               user/libc/time.c \
               user/libc/math.c
 LIBC_OBJS  := $(LIBC_SRCS:.c=.o)
@@ -82,7 +83,7 @@ LIBC_CRT0  := user/libc/crt0.o
 LIBC_ASM   := user/libc_syscall.o
 LIBC_A     := user/libc.a
 LIBC_SO    := user/libc.so.6
-LIBC_HDRS  := $(wildcard user/include/*.h user/include/sys/*.h user/libc/*.h)
+LIBC_HDRS  := $(wildcard user/include/*.h user/include/sys/*.h user/include/arpa/*.h user/include/netinet/*.h user/libc/*.h)
 DYN_OBJ    := user/linux_dyn.o
 DYN_ELF    := user/linux_dyn.elf
 CRT0_OBJ   := user/crt0.o
@@ -171,11 +172,8 @@ $(VI_OBJ): user/vi.c
 $(VI_ELF): $(CRT0_OBJ) $(VI_OBJ) $(LIBC_ASM)
 	$(LD) -m elf_i386 -pie --hash-style=sysv --strip-all -nostdlib -o $@ $(CRT0_OBJ) $(VI_OBJ) $(LIBC_ASM)
 
-$(TELNET_OBJ): user/telnet.c
-	$(CC) -m32 -std=c89 -pedantic -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-mmx -mno-sse2 -mno-80387 -msoft-float -fPIC -O2 -c $< -o $@
-
-$(TELNET_ELF): $(CRT0_OBJ) $(TELNET_OBJ) $(LIBC_ASM)
-	$(LD) -m elf_i386 -pie --hash-style=sysv --strip-all -nostdlib -o $@ $(CRT0_OBJ) $(TELNET_OBJ) $(LIBC_ASM)
+$(TELNET_ELF): user/telnet.c $(CC_ELF) $(AS_ELF) $(LD_ELF) $(LIBC_A) $(LIBC_HDRS)
+	./$(CC_ELF) -Iuser/include user/telnet.c -o $@
 
 $(SH_OBJ): user/sh.c
 	$(CC) -m32 -std=c89 -pedantic -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -mno-sse -mno-mmx -mno-sse2 -mno-80387 -msoft-float -fPIC -Os -c $< -o $@
