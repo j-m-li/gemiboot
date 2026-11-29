@@ -7,6 +7,7 @@
 #include "ps2.h"
 #include "idt.h"
 #include "pic.h"
+#include "pit.h"
 #include "io.h"
 #include "serial.h"
 
@@ -35,10 +36,41 @@ static void mouse_flush_buffer(void)
     }
 }
 
-static int mouse_read_aux_byte(uint8_t *out_status, uint8_t *out_data, int timeout_loops)
+static int mouse_read_obf_byte(uint8_t *out_status, uint8_t *out_data, uint32_t timeout_ms)
 {
-    int t;
-    for (t = 0; t < timeout_loops; t++) {
+    uint32_t loops = timeout_ms * 50U;
+    uint32_t t;
+    if (loops < 50U) {
+        loops = 50U;
+    }
+    for (t = 0U; t < loops; t++) {
+        uint8_t st = inb(PS2_STATUS_PORT);
+        if (st == 0xFFU) {
+            return -1;
+        }
+        if ((st & 0x01U) != 0U) {
+            uint8_t d = inb(PS2_DATA_PORT);
+            if (out_status != NULL) {
+                *out_status = st;
+            }
+            if (out_data != NULL) {
+                *out_data = d;
+            }
+            return 0;
+        }
+        pit_udelay(20U);
+    }
+    return -1;
+}
+
+static int mouse_read_aux_byte(uint8_t *out_status, uint8_t *out_data, uint32_t timeout_ms)
+{
+    uint32_t loops = timeout_ms * 50U;
+    uint32_t t;
+    if (loops < 50U) {
+        loops = 50U;
+    }
+    for (t = 0U; t < loops; t++) {
         uint8_t st = inb(PS2_STATUS_PORT);
         if (st == 0xFFU) {
             return -1;
@@ -55,47 +87,45 @@ static int mouse_read_aux_byte(uint8_t *out_status, uint8_t *out_data, int timeo
                 return 0;
             }
         }
-        io_wait();
+        pit_udelay(20U);
     }
     return -1;
 }
 
-static int mouse_send_cmd_raw(uint8_t ctrl_cmd, uint8_t data,
-                              uint8_t *reply_status, uint8_t *reply_data)
+static int mouse_send_loopback(uint8_t data, uint8_t *reply_data)
 {
+    uint8_t st = 0U;
     if (ps2_wait_write() < 0) {
         return -1;
     }
-    outb(PS2_CMD_PORT, ctrl_cmd);
+    outb(PS2_CMD_PORT, 0xD3U);
     if (ps2_wait_write() < 0) {
         return -1;
     }
     outb(PS2_DATA_PORT, data);
-    return mouse_read_aux_byte(reply_status, reply_data, 50000);
+    return mouse_read_obf_byte(&st, reply_data, 50U);
 }
 
-static bool_t mouse_probe_mux(uint8_t *out_ver)
+static bool_t mouse_set_mux_mode(bool_t enable, uint8_t *out_ver)
 {
-    uint8_t st = 0U;
+    uint8_t b2 = enable ? 0x56U : 0xF6U;
+    uint8_t b3 = enable ? 0xA4U : 0xA5U;
     uint8_t d  = 0U;
 
     mouse_flush_buffer();
 
     /*
-     * Synaptics/Compaq Active Multiplexing v1.1 probe via 8042 AUX loopback (0xD3):
-     * Send 0xF0, 0x56, 0xA4, 0xA5. Non-MUX controllers echo 0xA5 unchanged;
-     * Active MUX controllers switch to MUX mode and return the version byte (!= 0xA5).
+     * Synaptics/Compaq PS/2 Active Multiplexing v1.1 (exact Linux i8042_set_mux_mode):
+     *   Enable  MUX: 3-byte 0xD3 loopback: 0xF0 -> 0xF0, 0x56 -> 0x56, 0xA4 -> version (!= 0xA4)
+     *   Disable MUX: 3-byte 0xD3 loopback: 0xF0 -> 0xF0, 0xF6 -> 0xF6, 0xA5 -> version (!= 0xA5)
      */
-    if (mouse_send_cmd_raw(0xD3U, 0xF0U, &st, &d) < 0 || d != 0xF0U) {
+    if (mouse_send_loopback(0xF0U, &d) < 0 || d != 0xF0U) {
         return FALSE;
     }
-    if (mouse_send_cmd_raw(0xD3U, 0x56U, &st, &d) < 0 || d != 0x56U) {
+    if (mouse_send_loopback(b2, &d) < 0 || d != b2) {
         return FALSE;
     }
-    if (mouse_send_cmd_raw(0xD3U, 0xA4U, &st, &d) < 0 || d != 0xA4U) {
-        return FALSE;
-    }
-    if (mouse_send_cmd_raw(0xD3U, 0xA5U, &st, &d) < 0 || d == 0xA5U || d == 0xACU) {
+    if (mouse_send_loopback(b3, &d) < 0 || d == b3 || (enable && (d == 0xACU || d == 0x9CU))) {
         return FALSE;
     }
     if (out_ver != NULL) {
@@ -104,47 +134,88 @@ static bool_t mouse_probe_mux(uint8_t *out_ver)
     return TRUE;
 }
 
+static bool_t mouse_is_mux_err(uint8_t st, uint8_t data)
+{
+    /*
+     * Bit 2 (0x04) is I8042_STR_MUXERR in MUX mode (and SYS flag on many ECs).
+     * Match Linux i8042_interrupt(): only treat it as a MUX error when data is 0xFC..0xFF.
+     */
+    return (mux_active && (st & 0x04U) != 0U && data >= 0xFCU) ? TRUE : FALSE;
+}
+
+static int mouse_read_port_byte(uint8_t port, uint8_t *out_data, uint32_t timeout_ms)
+{
+    int attempts;
+    for (attempts = 0; attempts < 8; attempts++) {
+        uint8_t st = 0U;
+        uint8_t d  = 0U;
+        if (mouse_read_aux_byte(&st, &d, timeout_ms) < 0) {
+            return -1;
+        }
+        if (mux_active) {
+            if (((st >> 6) & 0x03U) != (port & 0x03U)) {
+                continue;
+            }
+            if (mouse_is_mux_err(st, d)) {
+                return -1;
+            }
+        }
+        if (out_data != NULL) {
+            *out_data = d;
+        }
+        return 0;
+    }
+    return -1;
+}
+
 static int mouse_write_port(uint8_t port, uint8_t cmd)
 {
     uint8_t ctrl_cmd = mux_active ? (uint8_t)(0x90U + (port & 0x03U)) : 0xD4U;
     int tries;
 
     for (tries = 0; tries < 2; tries++) {
-        uint8_t st = 0U;
-        uint8_t d  = 0U;
-        if (mouse_send_cmd_raw(ctrl_cmd, cmd, &st, &d) < 0) {
+        int drain;
+        if (ps2_wait_write() < 0) {
             return -1;
         }
-        if (mux_active && (((st >> 6) & 0x03U) != (port & 0x03U))) {
-            continue;
+        outb(PS2_CMD_PORT, ctrl_cmd);
+        if (ps2_wait_write() < 0) {
+            return -1;
         }
-        if (d == 0xFAU) {
-            return 0;
+        outb(PS2_DATA_PORT, cmd);
+
+        for (drain = 0; drain < 6; drain++) {
+            uint8_t d = 0U;
+            if (mouse_read_port_byte(port, &d, 50U) < 0) {
+                return -1;
+            }
+            if (d == 0xFAU) {
+                return 0;
+            }
+            if (d == 0xFEU) {
+                break; /* Resend requested */
+            }
+            /* Otherwise skip stray streaming byte before ACK */
         }
-        if (d == 0xFEU && tries == 0) {
-            continue;
-        }
-        return -1;
     }
     return -1;
 }
 
 static int mouse_init_port(uint8_t port)
 {
-    uint8_t st = 0U;
     uint8_t dev_id = 0U;
     bool_t  alive = FALSE;
 
     mouse_flush_buffer();
 
-    /* Probe device with Disable Data Reporting (0xF5), fallback to Reset (0xFF) */
+    /* Probe device with Disable Data Reporting (0xF5), fallback to full Reset (0xFF) */
     if (mouse_write_port(port, 0xF5U) == 0) {
         alive = TRUE;
     } else if (mouse_write_port(port, 0xFFU) == 0) {
         uint8_t b0 = 0U, b1 = 0U;
-        /* PS/2 mouse reset completes with 0xAA (BAT OK) + 0x00 (device ID) */
-        if (mouse_read_aux_byte(&st, &b0, 300000) == 0 && b0 == 0xAAU) {
-            (void)mouse_read_aux_byte(&st, &b1, 50000);
+        /* PS/2 mouse reset completes with 0xAA (BAT OK) + 0x00 (device ID) within ~500 ms */
+        if (mouse_read_port_byte(port, &b0, 600U) == 0 && b0 == 0xAAU) {
+            (void)mouse_read_port_byte(port, &b1, 100U);
             alive = TRUE;
         }
     }
@@ -155,15 +226,16 @@ static int mouse_init_port(uint8_t port)
 
     mouse_flush_buffer();
 
-    /* Reset to standard 3-byte PS/2 relative defaults & stream mode */
+    /* Reset to standard 3-byte PS/2 relative defaults (exits ALPS/Synaptics absolute modes) */
     if (mouse_write_port(port, 0xF6U) != 0) {
         return -1;
     }
-    (void)mouse_write_port(port, 0xEAU);
+    (void)mouse_write_port(port, 0xE6U); /* 1:1 scaling */
+    (void)mouse_write_port(port, 0xEAU); /* Stream mode */
 
     /* Query PS/2 device ID to detect 3-byte (0x00) vs 4-byte IntelliMouse (0x03/0x04) */
     if (mouse_write_port(port, 0xF2U) == 0) {
-        if (mouse_read_aux_byte(&st, &dev_id, 50000) == 0) {
+        if (mouse_read_port_byte(port, &dev_id, 50U) == 0) {
             pkt_len[port] = (dev_id == 0x03U || dev_id == 0x04U) ? 4U : 3U;
         }
     }
@@ -260,7 +332,11 @@ void mouse_inject_byte(uint8_t data)
 
 void mouse_inject_aux_byte(uint8_t status, uint8_t data)
 {
-    uint8_t port = mux_active ? (uint8_t)((status >> 6) & 0x03U) : 0U;
+    uint8_t port;
+    if (mouse_is_mux_err(status, data)) {
+        return; /* Ignore 8042 Active MUX error/timeout byte (0xFC..0xFF with MUXERR) */
+    }
+    port = mux_active ? (uint8_t)((status >> 6) & 0x03U) : 0U;
     mouse_inject_byte_port(port, data);
 }
 
@@ -390,15 +466,24 @@ void mouse_init(int32_t max_width, int32_t max_height)
         pkt_len[p]   = 3U;
     }
 
+    /* Temporarily disable keyboard port so stray scancodes cannot interfere with MUX/AUX probing */
+    ps2_write_cmd(0xADU);
+    mouse_flush_buffer();
+
     /* Probe Synaptics/Compaq PS/2 Active Multiplexing (AUX0..AUX3 on laptops) */
-    if (mouse_probe_mux(&mux_version)) {
+    if (mouse_set_mux_mode(TRUE, &mux_version)) {
         uint8_t cfg;
         mux_active = TRUE;
-        /* Ensure AUX ports & IRQ12 remain enabled after switching to MUX mode */
+        /* Enable each individual MUX AUX port (0x90..0x93 + 0xA8), matching Linux i8042_enable_mux_ports() */
+        for (p = 0U; p < MOUSE_MAX_PORTS; p++) {
+            ps2_write_cmd((uint8_t)(0x90U + p));
+            ps2_write_cmd(0xA8U);
+        }
+        /* Ensure AUX ports & IRQ12 remain enabled after switching to MUX mode (keep KBD disabled until probe finishes) */
         ps2_write_cmd(0x20U);
         cfg = ps2_read_data();
-        cfg |= (uint8_t)((1U << 0) | (1U << 1));
-        cfg &= (uint8_t)~((1U << 4) | (1U << 5));
+        cfg |= (uint8_t)((1U << 0) | (1U << 1) | (1U << 4) | (1U << 6));
+        cfg &= (uint8_t)~(1U << 5);
         ps2_write_cmd(0x60U);
         ps2_write_data(cfg);
         ps2_write_cmd(0xA8U);
@@ -412,12 +497,8 @@ void mouse_init(int32_t max_width, int32_t max_height)
         }
 
         if (ps2_port_mask == 0U) {
-            /* No device answered on MUX AUX0..AUX3: fall back to legacy 0xD4 mode */
-            uint8_t st = 0U, d = 0U;
-            (void)mouse_send_cmd_raw(0xD3U, 0xF0U, &st, &d);
-            (void)mouse_send_cmd_raw(0xD3U, 0x56U, &st, &d);
-            (void)mouse_send_cmd_raw(0xD3U, 0xA5U, &st, &d);
-            (void)mouse_send_cmd_raw(0xD3U, 0xA4U, &st, &d);
+            /* No device answered on MUX AUX0..AUX3: disable MUX and fall back to legacy 0xD4 mode */
+            (void)mouse_set_mux_mode(FALSE, NULL);
             mux_active = FALSE;
             (void)mouse_init_port(0U);
         }
@@ -425,6 +506,8 @@ void mouse_init(int32_t max_width, int32_t max_height)
         (void)mouse_init_port(0U);
     }
 
+    /* Re-enable keyboard port */
+    ps2_write_cmd(0xAEU);
     mouse_flush_buffer();
 
     irq_register_handler(12, mouse_irq_handler);

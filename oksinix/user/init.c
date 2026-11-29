@@ -120,7 +120,15 @@ int bin_init_main(int argc, char **argv)
         int printed = 0;
         fd_puts(fd_out, "[/bin/init] PS/2 mouse/trackpad active (");
         if (mouse_is_mux_active()) {
-            fd_puts(fd_out, "MUX ");
+            uint8_t ver = mouse_get_mux_version();
+            char vbuf[8];
+            const char *hex = "0123456789abcdef";
+            vbuf[0] = 'M'; vbuf[1] = 'U'; vbuf[2] = 'X'; vbuf[3] = ' ';
+            vbuf[4] = hex[(ver >> 4) & 0x0FU];
+            vbuf[5] = hex[ver & 0x0FU];
+            vbuf[6] = ' ';
+            vbuf[7] = '\0';
+            fd_puts(fd_out, vbuf);
             for (p = 0; p < 4; p++) {
                 if ((mask & (uint8_t)(1U << p)) != 0U) {
                     char tag[6];
@@ -137,6 +145,8 @@ int bin_init_main(int argc, char **argv)
             fd_puts(fd_out, "legacy AUX");
         }
         fd_puts(fd_out, ")\n");
+    } else {
+        fd_puts(fd_out, "[/bin/init] No PS/2 mouse/trackpad detected\n");
     }
 
     if (xhci_is_initialized()) {
