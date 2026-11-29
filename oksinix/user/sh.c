@@ -925,8 +925,10 @@ int main(int argc, char **argv)
     for (;;) {
         uint8_t ch;
         int need_redraw = 0;
+        int burst = 0;
 
-        while (sys_read(0, &ch, 1U) == 1) {
+        while (burst < 32 && sys_read(0, &ch, 1U) == 1) {
+            burst++;
             if (ch == '\n') {
                 sh_putc('\n');
                 line[line_len] = '\0';

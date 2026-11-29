@@ -8,20 +8,49 @@
 #include "serial.h"
 #include "io.h"
 
+static int serial_present = 0;
+
 void serial_init(void)
 {
+    uint8_t lsr;
+
     outb(COM1_PORT + 1, 0x00); /* Disable all interrupts */
     outb(COM1_PORT + 3, 0x80); /* Enable DLAB (set baud rate divisor) */
     outb(COM1_PORT + 0, 0x01); /* Divisor 1 (115200 baud) lo byte */
     outb(COM1_PORT + 1, 0x00); /* Divisor hi byte */
     outb(COM1_PORT + 3, 0x03); /* 8 bits, no parity, one stop bit */
     outb(COM1_PORT + 2, 0xC7); /* Enable FIFO, clear them, 14-byte threshold */
-    outb(COM1_PORT + 4, 0x0B); /* IRQs enabled, RTS/DSR set */
+
+    /* Probe 16550 UART via loopback mode (absent ports float 0xFF or 0x00) */
+    outb(COM1_PORT + 4, 0x1E); /* Loopback + RTS/DTR/OUT1/OUT2 */
+    outb(COM1_PORT + 0, 0xAE); /* Send test byte 0xAE */
+    if (inb(COM1_PORT + 0) != 0xAEU) {
+        serial_present = 0;
+        return;
+    }
+
+    /* Normal operation mode: IRQs enabled, RTS/DSR set */
+    outb(COM1_PORT + 4, 0x0B);
+
+    /* Reject floating bus and drain any stale RX bytes */
+    lsr = inb(COM1_PORT + 5);
+    if (lsr == 0xFFU) {
+        serial_present = 0;
+        return;
+    }
+    while ((lsr & 0x01U) != 0U && lsr != 0xFFU) {
+        (void)inb(COM1_PORT);
+        lsr = inb(COM1_PORT + 5);
+    }
+    serial_present = 1;
 }
 
 void serial_putc(char c)
 {
     int timeout = 100000;
+    if (!serial_present) {
+        return;
+    }
     if (c == '\n') {
         serial_putc('\r');
     }
@@ -40,11 +69,27 @@ void serial_puts(const char *s)
 
 int serial_received(void)
 {
-    return (inb(COM1_PORT + 5) & 0x01) != 0;
+    uint8_t lsr;
+    if (!serial_present) {
+        return 0;
+    }
+    lsr = inb(COM1_PORT + 5);
+    if (lsr == 0xFFU || (lsr & 0x01U) == 0U) {
+        return 0;
+    }
+    /* Discard framing/parity/break/overrun noise on unconnected COM1 lines */
+    if ((lsr & 0x1EU) != 0U) {
+        (void)inb(COM1_PORT);
+        return 0;
+    }
+    return 1;
 }
 
 char serial_getc(void)
 {
+    if (!serial_present) {
+        return '\0';
+    }
     while (!serial_received()) {
         /* wait */
     }

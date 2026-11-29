@@ -809,52 +809,55 @@ int main(int argc, char **argv)
             need_present = 1;
         }
 
-        /* Poll keyboard shortcuts */
-        for (;;) {
-            char key = '\0';
-            if (kbd_fd >= 0 && read(kbd_fd, &kev, sizeof(kev)) == (ssize_t)sizeof(kev)) {
-                if (kev.released) {
-                    continue;
-                }
-                key = kev.ascii;
-            } else if (read(0, &ch, 1U) == 1) {
-                key = (char)ch;
-            } else {
-                break;
-            }
-
-            if (key == 'q' || key == 'Q' || key == 27) {
-                running = 0;
-                break;
-            } else if (key == 'c' || key == 'C') {
-                clear_canvas();
-                sprintf(status_msg, "CANVAS CLEARED");
-                need_present = 1;
-            } else if (key == 'l' || key == 'L') {
-                line_mode = !line_mode;
-                sprintf(status_msg, line_mode ? "MODE: STRAIGHT LINE" : "MODE: FREEHAND");
-                draw_toolbar(active_col, line_mode, brush_sz);
-                need_present = 1;
-            } else if (key == '1') {
-                brush_sz = 1;
-                sprintf(status_msg, "BRUSH: 1PX");
-                draw_toolbar(active_col, line_mode, brush_sz);
-                need_present = 1;
-            } else if (key == '3') {
-                brush_sz = 3;
-                sprintf(status_msg, "BRUSH: 3PX");
-                draw_toolbar(active_col, line_mode, brush_sz);
-                need_present = 1;
-            } else if (key == 's' || key == 'S') {
-                draw_status_bar(active_col, line_mode, cur_x, cur_y, "SAVED");
-                if (save_bmp(out_path, &saved_bytes) == 0) {
-                    saved_ok = 1;
-                    sprintf(status_msg, "SAVED %s", out_path);
-                    log_serial("[PAINT] Saved BMP successfully\n");
+        /* Poll keyboard shortcuts (bounded per frame so rendering is never starved) */
+        {
+            int kburst;
+            for (kburst = 0; kburst < 16; kburst++) {
+                char key = '\0';
+                if (kbd_fd >= 0 && read(kbd_fd, &kev, sizeof(kev)) == (ssize_t)sizeof(kev)) {
+                    if (kev.released) {
+                        continue;
+                    }
+                    key = kev.ascii;
+                } else if (read(0, &ch, 1U) == 1) {
+                    key = (char)ch;
                 } else {
-                    sprintf(status_msg, "SAVE FAILED!");
+                    break;
                 }
-                need_present = 1;
+
+                if (key == 'q' || key == 'Q' || key == 27) {
+                    running = 0;
+                    break;
+                } else if (key == 'c' || key == 'C') {
+                    clear_canvas();
+                    sprintf(status_msg, "CANVAS CLEARED");
+                    need_present = 1;
+                } else if (key == 'l' || key == 'L') {
+                    line_mode = !line_mode;
+                    sprintf(status_msg, line_mode ? "MODE: STRAIGHT LINE" : "MODE: FREEHAND");
+                    draw_toolbar(active_col, line_mode, brush_sz);
+                    need_present = 1;
+                } else if (key == '1') {
+                    brush_sz = 1;
+                    sprintf(status_msg, "BRUSH: 1PX");
+                    draw_toolbar(active_col, line_mode, brush_sz);
+                    need_present = 1;
+                } else if (key == '3') {
+                    brush_sz = 3;
+                    sprintf(status_msg, "BRUSH: 3PX");
+                    draw_toolbar(active_col, line_mode, brush_sz);
+                    need_present = 1;
+                } else if (key == 's' || key == 'S') {
+                    draw_status_bar(active_col, line_mode, cur_x, cur_y, "SAVED");
+                    if (save_bmp(out_path, &saved_bytes) == 0) {
+                        saved_ok = 1;
+                        sprintf(status_msg, "SAVED %s", out_path);
+                        log_serial("[PAINT] Saved BMP successfully\n");
+                    } else {
+                        sprintf(status_msg, "SAVE FAILED!");
+                    }
+                    need_present = 1;
+                }
             }
         }
 
