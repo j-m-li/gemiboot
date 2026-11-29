@@ -83,7 +83,7 @@ LIBC_CRT0  := user/libc/crt0.o
 LIBC_ASM   := user/libc_syscall.o
 LIBC_A     := user/libc.a
 LIBC_SO    := user/libc.so.6
-LIBC_HDRS  := $(wildcard user/include/*.h user/include/sys/*.h user/include/arpa/*.h user/include/netinet/*.h user/libc/*.h)
+LIBC_HDRS  := $(wildcard user/include/*.h user/include/sys/*.h user/include/arpa/*.h user/include/netinet/*.h user/include/linux/*.h user/libc/*.h)
 DYN_OBJ    := user/linux_dyn.o
 DYN_ELF    := user/linux_dyn.elf
 CRT0_OBJ   := user/crt0.o
@@ -102,6 +102,7 @@ LD_OBJ     := user/ld.o
 LD_ELF     := user/ld.elf
 AR_OBJ     := user/ar.o
 AR_ELF     := user/ar.elf
+PAINT_ELF  := user/paint.elf
 CCIA_FILE  := $(firstword $(wildcard $(CCIA_BIN) ../../ccia/ccia-i386_stage3 ../ccia/ccia-i386_stage3))
 CCIA_ARG   := $(if $(CCIA_FILE),--ccia $(CCIA_FILE),)
 BOOT_IMG   := oksinix.img
@@ -199,8 +200,11 @@ $(LD_ELF): $(CRT0_OBJ) $(LD_OBJ) $(LIBC_ASM)
 $(AR_ELF): user/ar.c $(CC_ELF) $(AS_ELF) $(LD_ELF) $(LIBC_A) $(LIBC_HDRS)
 	./$(CC_ELF) -Iuser/include user/ar.c -o $@
 
-$(BOOT_IMG): $(MBR_BIN) $(KERNEL_BIN) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(LIBC_A) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) $(AR_ELF) $(CCIA_FILE) scripts/mkdisk.py
-	python3 scripts/mkdisk.py $(MBR_BIN) $(KERNEL_BIN) $(BOOT_IMG) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) --ar $(AR_ELF) --libca $(LIBC_A) $(CCIA_ARG)
+$(PAINT_ELF): user/paint.c $(CC_ELF) $(AS_ELF) $(LD_ELF) $(LIBC_A) $(LIBC_HDRS)
+	./$(CC_ELF) -Iuser/include user/paint.c -o $@
+
+$(BOOT_IMG): $(MBR_BIN) $(KERNEL_BIN) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(LIBC_A) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) $(AR_ELF) $(PAINT_ELF) $(CCIA_FILE) scripts/mkdisk.py
+	python3 scripts/mkdisk.py $(MBR_BIN) $(KERNEL_BIN) $(BOOT_IMG) $(LINUX_ELF) $(DYN_ELF) $(SHLIB_SO) $(LIBC_SO) $(CC_ELF) $(VI_ELF) $(TELNET_ELF) $(SH_ELF) $(AS_ELF) $(LD_ELF) --ar $(AR_ELF) --paint $(PAINT_ELF) --libca $(LIBC_A) $(CCIA_ARG)
 
 $(USB_DISK): $(BOOT_IMG)
 	cp $(BOOT_IMG) $(USB_DISK)
@@ -239,4 +243,4 @@ test: $(KERNEL_ELF) $(BOOT_IMG) $(USB_DISK)
 	python3 tests/test_qemu.py $(BOOT_IMG) $(USB_DISK) $(KERNEL_ELF)
 
 clean:
-	rm -f $(OBJS) *.img $(MBR_OBJ) $(MBR_BIN) $(LINUX_OBJ) $(LINUX_ELF) $(SHLIB_OBJ) $(SHLIB_SO) $(LIBC_OBJS) $(LIBC_START) $(LIBC_CRT0) $(LIBC_ASM) $(LIBC_A) $(LIBC_SO) $(DYN_OBJ) $(DYN_ELF) $(CRT0_OBJ) $(CC_OBJ) $(CC_ELF) $(VI_OBJ) $(VI_ELF) $(TELNET_OBJ) $(TELNET_ELF) $(SH_OBJ) $(SH_ELF) $(AS_OBJ) $(AS_ELF) $(LD_OBJ) $(LD_ELF) $(AR_OBJ) $(AR_ELF) $(KERNEL_ELF) $(KERNEL_BIN) tests/*.ppm
+	rm -f $(OBJS) *.img $(MBR_OBJ) $(MBR_BIN) $(LINUX_OBJ) $(LINUX_ELF) $(SHLIB_OBJ) $(SHLIB_SO) $(LIBC_OBJS) $(LIBC_START) $(LIBC_CRT0) $(LIBC_ASM) $(LIBC_A) $(LIBC_SO) $(DYN_OBJ) $(DYN_ELF) $(CRT0_OBJ) $(CC_OBJ) $(CC_ELF) $(VI_OBJ) $(VI_ELF) $(TELNET_OBJ) $(TELNET_ELF) $(SH_OBJ) $(SH_ELF) $(AS_OBJ) $(AS_ELF) $(LD_OBJ) $(LD_ELF) $(AR_OBJ) $(AR_ELF) $(PAINT_ELF) $(KERNEL_ELF) $(KERNEL_BIN) tests/*.ppm

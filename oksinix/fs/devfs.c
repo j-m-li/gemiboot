@@ -116,12 +116,13 @@ static int32_t dev_kbd_read(struct vfs_node *node, uint32_t offset, uint32_t siz
     return 0;
 }
 
-/* /dev/mouse (13, 63) - PS/2 Mouse state reader */
+/* /dev/mouse (13, 63) - PS/2 & USB Mouse state reader */
 static int32_t dev_mouse_read(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buf)
 {
     struct mouse_state ms;
     (void)node;
     (void)offset;
+    xhci_poll();
     mouse_get_state(&ms);
     if (size >= sizeof(struct mouse_state)) {
         memcpy(buf, &ms, sizeof(struct mouse_state));
@@ -136,17 +137,18 @@ static int32_t dev_mouse_read(struct vfs_node *node, uint32_t offset, uint32_t s
     return 0;
 }
 
-/* /dev/fb0 (29, 0) - VGA 640x480 framebuffer device */
+/* /dev/fb0 (29, 0) - Dynamic resolution 1-bpp-index (16-color VGA palette) framebuffer device */
 static int32_t dev_fb0_read(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buf)
 {
     const uint8_t *fb = vga_get_backbuffer();
+    uint32_t fb_size = vga_get_fb_size();
     uint32_t avail;
     (void)node;
 
-    if (offset >= VGA_FB_SIZE) {
+    if (offset >= fb_size) {
         return 0;
     }
-    avail = VGA_FB_SIZE - offset;
+    avail = fb_size - offset;
     if (size > avail) {
         size = avail;
     }
@@ -157,13 +159,14 @@ static int32_t dev_fb0_read(struct vfs_node *node, uint32_t offset, uint32_t siz
 static int32_t dev_fb0_write(struct vfs_node *node, uint32_t offset, uint32_t size, const uint8_t *buf)
 {
     uint8_t *fb = vga_get_backbuffer();
+    uint32_t fb_size = vga_get_fb_size();
     uint32_t avail;
     (void)node;
 
-    if (offset >= VGA_FB_SIZE) {
+    if (offset >= fb_size) {
         return 0;
     }
-    avail = VGA_FB_SIZE - offset;
+    avail = fb_size - offset;
     if (size > avail) {
         size = avail;
     }
@@ -272,7 +275,7 @@ void devfs_init(void)
 
     fb_node = vfs_lookup("/dev/fb0");
     if (fb_node != NULL) {
-        fb_node->size = VGA_FB_SIZE;
+        fb_node->size = vga_get_fb_size();
     }
 
     (void)devfs_register_usb_disks();

@@ -55,7 +55,10 @@ void    vga_draw_line(int32_t x0, int32_t y0, int32_t x1, int32_t y1, uint8_t co
 void    vga_draw_char(int32_t x, int32_t y, char c, uint8_t fg, uint8_t bg, bool_t transparent);
 void    vga_draw_string(int32_t x, int32_t y, const char *str, uint8_t fg, uint8_t bg, bool_t transparent);
 void    vga_draw_cursor(int32_t x, int32_t y, uint8_t buttons);
-void    vga_present(void);
+void     vga_present(void);
 uint8_t *vga_get_backbuffer(void);
+uint32_t vga_get_width(void);
+uint32_t vga_get_height(void);
+uint32_t vga_get_fb_size(void);
 
 #endif /* OKSINIX_VGA_H */

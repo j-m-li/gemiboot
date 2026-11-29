@@ -5,6 +5,7 @@
  */
 
 #include "vga.h"
+#include "acpi.h"
 #include "multiboot.h"
 #include "pci.h"
 #include "io.h"
@@ -39,6 +40,11 @@
 static uint8_t vga_backbuffer[VGA_FB_SIZE];
 static uint8_t vga_plane_buf[VGA_PLANE_SIZE];
 static volatile uint8_t * const vga_vram = (volatile uint8_t *)VGA_FB_PHYS;
+
+/* Dynamic logical framebuffer dimensions and active backbuffer */
+static uint32_t fb_width      = VGA_WIDTH;
+static uint32_t fb_height     = VGA_HEIGHT;
+static uint8_t *fb_backbuffer = vga_backbuffer;
 
 /* Linear Framebuffer (VESA VBE 2.0 / Multiboot / Bochs VBE) state */
 static bool_t            lfb_active  = FALSE;
@@ -217,8 +223,8 @@ static void mark_dirty(int32_t y0, int32_t y1)
     if (y0 < 0) {
         y0 = 0;
     }
-    if (y1 >= VGA_HEIGHT) {
-        y1 = VGA_HEIGHT - 1;
+    if (y1 >= (int32_t)fb_height) {
+        y1 = (int32_t)fb_height - 1;
     }
     if (y0 < dirty_y_min) {
         dirty_y_min = y0;
@@ -310,9 +316,11 @@ static int vga_activate_lfb(uint32_t phys, uint32_t width, uint32_t height,
                             const char *source)
 {
     uint32_t y;
+    uint32_t need;
 
     if (phys == 0 || phys == VGA_FB_PHYS ||
-        width < (uint32_t)VGA_WIDTH || height < (uint32_t)VGA_HEIGHT ||
+        width < 320U || height < 200U ||
+        width > 2048U || height > 1536U ||
         (bpp != 32U && bpp != 24U && bpp != 16U && bpp != 15U)) {
         return -1;
     }
@@ -329,12 +337,49 @@ static int vga_activate_lfb(uint32_t phys, uint32_t width, uint32_t height,
     lfb_bpp     = bpp;
     lfb_red_pos = (red_pos == 0U || red_pos == 16U) ? red_pos : 16U;
 
+    need = width * height;
+    if (need <= (uint32_t)VGA_FB_SIZE) {
+        fb_width      = width;
+        fb_height     = height;
+        fb_backbuffer = vga_backbuffer;
+    } else if (need <= 0x00400000U) {
+        uint32_t bb_phys = 0U;
+        if (acpi_is_usable_ram(0x00800000U, need)) {
+            bb_phys = 0x00800000U;
+        } else {
+            uint32_t cand = acpi_find_usable_ram(0x03000000U, need, 4096U);
+            if (cand != 0U && acpi_is_usable_ram(cand, need)) {
+                bb_phys = cand;
+            }
+        }
+        if (bb_phys != 0U) {
+            fb_width      = width;
+            fb_height     = height;
+            fb_backbuffer = (uint8_t *)(uintptr_t)bb_phys;
+        } else if (width >= (uint32_t)VGA_WIDTH && height >= (uint32_t)VGA_HEIGHT) {
+            fb_width      = VGA_WIDTH;
+            fb_height     = VGA_HEIGHT;
+            fb_backbuffer = vga_backbuffer;
+        } else {
+            lfb_active = FALSE;
+            return -1;
+        }
+    } else if (width >= (uint32_t)VGA_WIDTH && height >= (uint32_t)VGA_HEIGHT) {
+        fb_width      = VGA_WIDTH;
+        fb_height     = VGA_HEIGHT;
+        fb_backbuffer = vga_backbuffer;
+    } else {
+        lfb_active = FALSE;
+        return -1;
+    }
+
     for (y = 0; y < lfb_height; y++) {
         memset((void *)(uintptr_t)(phys + y * lfb_pitch), 0, lfb_pitch);
     }
 
-    kprintf("[FB] Linear Framebuffer active via %s (%ux%ux%u at 0x%08x, pitch=%u)\n",
-            source, lfb_width, lfb_height, (uint32_t)lfb_bpp, lfb_phys, lfb_pitch);
+    kprintf("[FB] Linear Framebuffer active via %s (%ux%ux%u at 0x%08x, pitch=%u, fb=%ux%u)\n",
+            source, lfb_width, lfb_height, (uint32_t)lfb_bpp, lfb_phys, lfb_pitch,
+            fb_width, fb_height);
     return 0;
 }
 
@@ -423,8 +468,8 @@ void vga_init(uint32_t mbi_addr)
 
     /* 2. Check VESA VBE 2.0 ModeInfoBlock populated by boot/mbr.S at 0x00007E00 */
     if (!lfb_active &&
-        *(const uint16_t *)0x00007E12UL == (uint16_t)VGA_WIDTH &&
-        *(const uint16_t *)0x00007E14UL == (uint16_t)VGA_HEIGHT) {
+        *(const uint16_t *)0x00007E12UL >= 320U &&
+        *(const uint16_t *)0x00007E14UL >= 200U) {
         (void)vga_try_vbe_mode_info(0x00007E00UL, "VESA VBE 2.0 BIOS");
     }
 
@@ -435,14 +480,17 @@ void vga_init(uint32_t mbi_addr)
 
     /* 4. Fallback to standard VGA Mode 12h 4-plane planar (0xA0000) */
     if (!lfb_active) {
+        fb_width      = VGA_WIDTH;
+        fb_height     = VGA_HEIGHT;
+        fb_backbuffer = vga_backbuffer;
         vga_program_mode12h();
     }
 
     vga_clear(COLOR_BLACK);
     vga_present();
 
-    kprintf("[VGA] Mode 12h framebuffer initialized (%dx%dx16 at 0x%08x)\n",
-            VGA_WIDTH, VGA_HEIGHT,
+    kprintf("[VGA] Mode 12h framebuffer initialized (%ux%ux16 at 0x%08x)\n",
+            fb_width, fb_height,
             (uint32_t)(lfb_active ? lfb_phys : VGA_FB_PHYS));
 }
 
@@ -454,39 +502,39 @@ void vga_get_fb_info(struct fb_info *out)
     if (lfb_active) {
         out->is_lfb    = TRUE;
         out->phys_addr = lfb_phys;
-        out->width     = lfb_width;
-        out->height    = lfb_height;
+        out->width     = fb_width;
+        out->height    = fb_height;
         out->pitch     = lfb_pitch;
         out->bpp       = lfb_bpp;
     } else {
         out->is_lfb    = FALSE;
         out->phys_addr = VGA_FB_PHYS;
-        out->width     = VGA_WIDTH;
-        out->height    = VGA_HEIGHT;
-        out->pitch     = VGA_WIDTH / 8U;
+        out->width     = fb_width;
+        out->height    = fb_height;
+        out->pitch     = fb_width / 8U;
         out->bpp       = 4U;
     }
 }
 
 void vga_clear(uint8_t color)
 {
-    memset(vga_backbuffer, color & 0x0FU, VGA_FB_SIZE);
+    memset(fb_backbuffer, color & 0x0FU, fb_width * fb_height);
     dirty_y_min = 0;
-    dirty_y_max = VGA_HEIGHT - 1;
+    dirty_y_max = (int32_t)fb_height - 1;
 }
 
 void vga_putpixel(int32_t x, int32_t y, uint8_t color)
 {
-    if (x >= 0 && x < VGA_WIDTH && y >= 0 && y < VGA_HEIGHT) {
-        vga_backbuffer[y * VGA_WIDTH + x] = (uint8_t)(color & 0x0FU);
+    if (x >= 0 && x < (int32_t)fb_width && y >= 0 && y < (int32_t)fb_height) {
+        fb_backbuffer[(uint32_t)y * fb_width + (uint32_t)x] = (uint8_t)(color & 0x0FU);
         mark_dirty(y, y);
     }
 }
 
 uint8_t vga_getpixel(int32_t x, int32_t y)
 {
-    if (x >= 0 && x < VGA_WIDTH && y >= 0 && y < VGA_HEIGHT) {
-        return vga_backbuffer[y * VGA_WIDTH + x];
+    if (x >= 0 && x < (int32_t)fb_width && y >= 0 && y < (int32_t)fb_height) {
+        return fb_backbuffer[(uint32_t)y * fb_width + (uint32_t)x];
     }
     return 0;
 }
@@ -498,13 +546,13 @@ uint8_t vga_getpixel_vram(int32_t x, int32_t y)
     uint32_t byte_off;
     uint8_t bit_mask;
 
-    if (x < 0 || x >= VGA_WIDTH || y < 0 || y >= VGA_HEIGHT) {
+    if (x < 0 || x >= (int32_t)fb_width || y < 0 || y >= (int32_t)fb_height) {
         return 0;
     }
 
     if (lfb_active) {
-        uint32_t x_off = (lfb_width > (uint32_t)VGA_WIDTH) ? ((lfb_width - (uint32_t)VGA_WIDTH) / 2U) : 0U;
-        uint32_t y_off = (lfb_height > (uint32_t)VGA_HEIGHT) ? ((lfb_height - (uint32_t)VGA_HEIGHT) / 2U) : 0U;
+        uint32_t x_off = (lfb_width > fb_width) ? ((lfb_width - fb_width) / 2U) : 0U;
+        uint32_t y_off = (lfb_height > fb_height) ? ((lfb_height - fb_height) / 2U) : 0U;
         volatile const uint8_t *row_ptr = lfb_base + ((uint32_t)y + y_off) * lfb_pitch;
         uint32_t px_x = (uint32_t)x + x_off;
         uint32_t i;
@@ -520,7 +568,7 @@ uint8_t vga_getpixel_vram(int32_t x, int32_t y)
                 }
             }
         }
-        return vga_backbuffer[y * VGA_WIDTH + x];
+        return fb_backbuffer[(uint32_t)y * fb_width + (uint32_t)x];
     }
 
     byte_off = (uint32_t)y * (VGA_WIDTH / 8U) + ((uint32_t)x >> 3);
@@ -544,12 +592,12 @@ void vga_fill_rect(int32_t x, int32_t y, int32_t w, int32_t h, uint8_t color)
     uint8_t c = (uint8_t)(color & 0x0FU);
 
     for (row = y; row < y + h; row++) {
-        if (row < 0 || row >= VGA_HEIGHT) {
+        if (row < 0 || row >= (int32_t)fb_height) {
             continue;
         }
         for (col = x; col < x + w; col++) {
-            if (col >= 0 && col < VGA_WIDTH) {
-                vga_backbuffer[row * VGA_WIDTH + col] = c;
+            if (col >= 0 && col < (int32_t)fb_width) {
+                fb_backbuffer[(uint32_t)row * fb_width + (uint32_t)col] = c;
             }
         }
     }
@@ -609,18 +657,18 @@ void vga_draw_char(int32_t x, int32_t y, char c, uint8_t fg, uint8_t bg, bool_t 
     for (row = 0; row < 8; row++) {
         uint8_t bits = font8x8_basic[idx][row];
         int32_t py = y + row;
-        if (py < 0 || py >= VGA_HEIGHT) {
+        if (py < 0 || py >= (int32_t)fb_height) {
             continue;
         }
         for (col = 0; col < 8; col++) {
             int32_t px = x + col;
-            if (px < 0 || px >= VGA_WIDTH) {
+            if (px < 0 || px >= (int32_t)fb_width) {
                 continue;
             }
             if ((bits & (0x80U >> col)) != 0) {
-                vga_backbuffer[py * VGA_WIDTH + px] = (uint8_t)(fg & 0x0FU);
+                fb_backbuffer[(uint32_t)py * fb_width + (uint32_t)px] = (uint8_t)(fg & 0x0FU);
             } else if (!transparent) {
-                vga_backbuffer[py * VGA_WIDTH + px] = (uint8_t)(bg & 0x0FU);
+                fb_backbuffer[(uint32_t)py * fb_width + (uint32_t)px] = (uint8_t)(bg & 0x0FU);
             }
         }
     }
@@ -684,34 +732,34 @@ void vga_present(void)
     if (y_start < 0) {
         y_start = 0;
     }
-    if (y_end >= VGA_HEIGHT) {
-        y_end = VGA_HEIGHT - 1;
+    if (y_end >= (int32_t)fb_height) {
+        y_end = (int32_t)fb_height - 1;
     }
 
     if (lfb_active) {
-        uint32_t x_off = (lfb_width > (uint32_t)VGA_WIDTH) ? ((lfb_width - (uint32_t)VGA_WIDTH) / 2U) : 0U;
-        uint32_t y_off = (lfb_height > (uint32_t)VGA_HEIGHT) ? ((lfb_height - (uint32_t)VGA_HEIGHT) / 2U) : 0U;
+        uint32_t x_off = (lfb_width > fb_width) ? ((lfb_width - fb_width) / 2U) : 0U;
+        uint32_t y_off = (lfb_height > fb_height) ? ((lfb_height - fb_height) / 2U) : 0U;
 
         for (y = y_start; y <= y_end; y++) {
-            const uint8_t *row_src = &vga_backbuffer[y * VGA_WIDTH];
+            const uint8_t *row_src = &fb_backbuffer[(uint32_t)y * fb_width];
             volatile uint8_t *row_dst = lfb_base + ((uint32_t)y + y_off) * lfb_pitch;
-            int32_t x;
+            uint32_t x;
 
             if (lfb_bpp == 32U) {
                 volatile uint32_t *dst32 = (volatile uint32_t *)(void *)row_dst + x_off;
                 if (lfb_red_pos == 0U) {
-                    for (x = 0; x < VGA_WIDTH; x++) {
+                    for (x = 0; x < fb_width; x++) {
                         uint32_t rgb = lfb_palette32[row_src[x] & 0x0FU];
                         dst32[x] = ((rgb & 0xFFU) << 16) | (rgb & 0xFF00U) | ((rgb >> 16) & 0xFFU);
                     }
                 } else {
-                    for (x = 0; x < VGA_WIDTH; x++) {
+                    for (x = 0; x < fb_width; x++) {
                         dst32[x] = lfb_palette32[row_src[x] & 0x0FU];
                     }
                 }
             } else if (lfb_bpp == 24U) {
                 volatile uint8_t *dst24 = row_dst + x_off * 3U;
-                for (x = 0; x < VGA_WIDTH; x++) {
+                for (x = 0; x < fb_width; x++) {
                     uint32_t rgb = lfb_palette32[row_src[x] & 0x0FU];
                     if (lfb_red_pos == 0U) {
                         dst24[x * 3 + 0] = (uint8_t)((rgb >> 16) & 0xFFU);
@@ -725,7 +773,7 @@ void vga_present(void)
                 }
             } else if (lfb_bpp == 16U || lfb_bpp == 15U) {
                 volatile uint16_t *dst16 = (volatile uint16_t *)(void *)row_dst + x_off;
-                for (x = 0; x < VGA_WIDTH; x++) {
+                for (x = 0; x < fb_width; x++) {
                     uint32_t rgb = lfb_palette32[row_src[x] & 0x0FU];
                     uint16_t r5 = (uint16_t)((rgb >> 19) & 0x1FU);
                     uint16_t g6 = (uint16_t)((rgb >> 10) & 0x3FU);
@@ -734,7 +782,7 @@ void vga_present(void)
                 }
             }
         }
-        dirty_y_min = VGA_HEIGHT;
+        dirty_y_min = (int32_t)fb_height;
         dirty_y_max = -1;
         return;
     }
@@ -793,6 +841,21 @@ void vga_present(void)
 uint8_t *vga_get_backbuffer(void)
 {
     dirty_y_min = 0;
-    dirty_y_max = VGA_HEIGHT - 1;
-    return vga_backbuffer;
+    dirty_y_max = (int32_t)fb_height - 1;
+    return fb_backbuffer;
+}
+
+uint32_t vga_get_width(void)
+{
+    return fb_width;
+}
+
+uint32_t vga_get_height(void)
+{
+    return fb_height;
+}
+
+uint32_t vga_get_fb_size(void)
+{
+    return fb_width * fb_height;
 }

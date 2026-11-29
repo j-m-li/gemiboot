@@ -116,7 +116,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_addr)
 
     ps2_init();
     kbd_init();
-    mouse_init(VGA_WIDTH, VGA_HEIGHT);
+    mouse_init((int32_t)vga_get_width(), (int32_t)vga_get_height());
 
     console_set_status("KERNEL: Probing PCI USB (xHCI/EHCI/OHCI/UHCI)...", 0);
     console_refresh();

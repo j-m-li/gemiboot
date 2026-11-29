@@ -7,6 +7,7 @@
 
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
@@ -118,6 +119,19 @@ int fcntl(int fd, int cmd, ...)
     return __libc_syscall_ret(__oksinix_int80(__NR_fcntl,
                                               (unsigned int)fd,
                                               (unsigned int)cmd,
+                                              arg, 0U, 0U));
+}
+
+int ioctl(int fd, unsigned long request, ...)
+{
+    unsigned int arg = 0U;
+    va_list ap;
+    va_start(ap, request);
+    arg = va_arg(ap, unsigned int);
+    va_end(ap);
+    return __libc_syscall_ret(__oksinix_int80(__NR_ioctl,
+                                              (unsigned int)fd,
+                                              (unsigned int)request,
                                               arg, 0U, 0U));
 }
 

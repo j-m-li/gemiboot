@@ -680,12 +680,78 @@ def main():
             w, h, num_colors = verify_ppm_screendump(ppm_path)
             print(f"[PASS] 9/11 VGA Framebuffer screendump verified ({w}x{h}, {num_colors} active palette colors)")
 
+            # 9b. Test Ring-3 framebuffer + mouse paint demo (/mnt/PAINT.ELF): draw lines with mouse & save BMP
+            send_keys_str(sock, "paint /mnt/DRAW.BMP\n")
+            wait_for_serial_after(serial_log_path, '[SH] exec="paint /mnt/DRAW.BMP"',
+                                  '[ELF32] Launching Linux i386 binary "/mnt/PAINT.ELF" in Ring 3')
+            time.sleep(0.35)
+            send_hmp_cmd(sock, "mouse_button 1", delay=0.12)
+            send_hmp_cmd(sock, "mouse_move 40 25", delay=0.12)
+            send_hmp_cmd(sock, "mouse_move 40 25", delay=0.12)
+            send_hmp_cmd(sock, "mouse_button 0", delay=0.12)
+            send_hmp_cmd(sock, "mouse_button 2", delay=0.12)
+            send_hmp_cmd(sock, "mouse_move -60 40", delay=0.12)
+            send_hmp_cmd(sock, "mouse_button 0", delay=0.12)
+            send_keys_str(sock, "s")
+            wait_for_serial_after(serial_log_path, '[SH] exec="paint /mnt/DRAW.BMP"',
+                                  "[PAINT] Saved BMP successfully", timeout=20.0)
+            send_keys_str(sock, "q")
+            paint_out = wait_for_serial_after(serial_log_path, '[SH] exec="paint /mnt/DRAW.BMP"', "oksinix:/#")
+            if "paint: saved /mnt/DRAW.BMP (640x480 4-bit BMP, 153718 bytes)" not in paint_out:
+                raise RuntimeError(f"Unexpected paint exit output:\n{paint_out}")
+            print("[PASS] 9b/15 Ring-3 framebuffer + mouse 'paint' (/mnt/PAINT.ELF: draw lines & save /mnt/DRAW.BMP) verified")
+
             # 10. Test ACPI S5 'shutdown' command powers off the QEMU VM cleanly
             send_keys_str(sock, "shutdown\n")
             serial_out = wait_for_serial(serial_log_path, "[ACPI] Entering S5 soft-off")
             rc = proc.wait(timeout=5)
             if rc != 0:
                 raise RuntimeError(f"Expected QEMU exit code 0 after ACPI shutdown, got {rc}")
+            # Verify /mnt/DRAW.BMP saved on FAT32 disk has valid 640x480 4-bit BMP header and drawn red pixels
+            with open(usb_disk_path, "rb") as df:
+                disk_bytes = df.read()
+            part = disk_bytes[384 * 512:]
+            fat_sec = 32
+            data_sec = 64
+            root = part[data_sec * 512:(data_sec + 2) * 512]
+            bmp_clus = None
+            bmp_size = 0
+            for off in range(0, 1024, 32):
+                ent = root[off:off + 32]
+                if ent[0:11] == b"DRAW    BMP":
+                    bmp_clus = (struct.unpack_from("<H", ent, 20)[0] << 16) | struct.unpack_from("<H", ent, 26)[0]
+                    bmp_size = struct.unpack_from("<I", ent, 28)[0]
+                    break
+            if bmp_clus is None or bmp_size != 153718:
+                raise RuntimeError(f"Expected /mnt/DRAW.BMP (153718 B) in FAT32 root, got clus={bmp_clus} size={bmp_size}")
+            bmp_data = bytearray()
+            cur_c = bmp_clus
+            while 2 <= cur_c < 0x0FFFFFF8 and len(bmp_data) < bmp_size:
+                c_off = (data_sec + cur_c - 2) * 512
+                bmp_data.extend(part[c_off:c_off + 512])
+                cur_c = struct.unpack_from("<I", part, fat_sec * 512 + cur_c * 4)[0] & 0x0FFFFFFF
+            bmp_data = bytes(bmp_data[:bmp_size])
+            if bmp_data[:2] != b"BM":
+                raise RuntimeError(f"Invalid BMP magic in /mnt/DRAW.BMP: {bmp_data[:2]!r}")
+            bw, bh = struct.unpack_from("<II", bmp_data, 18)
+            bpp = struct.unpack_from("<H", bmp_data, 28)[0]
+            if (bw, bh, bpp) != (640, 480, 4):
+                raise RuntimeError(f"Unexpected BMP geometry: {bw}x{bh}@{bpp}bpp")
+            # Count red (index 4) and white (index 15) pixels in canvas rows (y=28..463)
+            red_px = 0
+            white_px = 0
+            for y in range(28, 464):
+                bmp_row = 479 - y
+                r_off = 118 + bmp_row * 320
+                for b in bmp_data[r_off:r_off + 320]:
+                    hi, lo = (b >> 4) & 0xF, b & 0xF
+                    if hi == 4: red_px += 1
+                    elif hi == 15: white_px += 1
+                    if lo == 4: red_px += 1
+                    elif lo == 15: white_px += 1
+            if red_px < 100 or white_px < 100000:
+                raise RuntimeError(f"Expected drawn red line on white canvas in /mnt/DRAW.BMP, got red={red_px} white={white_px}")
+            print(f"[PASS] 9c/15 Saved /mnt/DRAW.BMP verified (640x480 4-bit BMP, {red_px} drawn red pixels on white canvas)")
             with open(serial_log_path, "r", errors="replace") as f:
                 serial_out = f.read()
             if "[ACPI] ACPI S5 fallback poweroff" in serial_out:

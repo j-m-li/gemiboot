@@ -14,6 +14,7 @@
 #include "fat32.h"
 #include "xhci.h"
 #include "pit.h"
+#include "vga.h"
 #include "console.h"
 #include "serial.h"
 #include "io.h"
@@ -2072,8 +2073,35 @@ void syscall_dispatch(struct isr_regs *regs)
             }
             ws->ws_row    = CON_ROWS;
             ws->ws_col    = CON_COLS;
-            ws->ws_xpixel = (uint16_t)(CON_COLS * CON_CELL_W);
-            ws->ws_ypixel = (uint16_t)(CON_ROWS * CON_CELL_H);
+            ws->ws_xpixel = (uint16_t)vga_get_width();
+            ws->ws_ypixel = (uint16_t)vga_get_height();
+            ret = 0;
+        } else if (req == 0x4600U /* FBIOGET_VSCREENINFO */ && arg3 != 0) {
+            uint32_t *vi = (uint32_t *)(uintptr_t)arg3;
+            if (!vm_user_range_ok(elf_pgdir, arg3, 160U, TRUE)) {
+                ret = -LINUX_EFAULT;
+                break;
+            }
+            memset(vi, 0, 160);
+            vi[0] = vga_get_width();   /* xres */
+            vi[1] = vga_get_height();  /* yres */
+            vi[2] = vga_get_width();   /* xres_virtual */
+            vi[3] = vga_get_height();  /* yres_virtual */
+            vi[6] = 8U;                /* bits_per_pixel (1 byte VGA index per pixel) */
+            ret = 0;
+        } else if (req == 0x4602U /* FBIOGET_FSCREENINFO */ && arg3 != 0) {
+            uint8_t *fi = (uint8_t *)(uintptr_t)arg3;
+            struct fb_info fbi;
+            if (!vm_user_range_ok(elf_pgdir, arg3, 68U, TRUE)) {
+                ret = -LINUX_EFAULT;
+                break;
+            }
+            memset(fi, 0, 68);
+            vga_get_fb_info(&fbi);
+            memcpy(fi, "Oksinix FB", 11);
+            *(uint32_t *)(void *)(fi + 16) = fbi.phys_addr;          /* smem_start */
+            *(uint32_t *)(void *)(fi + 20) = vga_get_fb_size();      /* smem_len */
+            *(uint32_t *)(void *)(fi + 44) = vga_get_width();        /* line_length */
             ret = 0;
         } else if (req == LINUX_TCGETS && arg3 != 0) {
             if (!vm_user_range_ok(elf_pgdir, arg3, 36U, TRUE)) {

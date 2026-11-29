@@ -693,7 +693,7 @@ static void sh_execute_line(char *line)
     }
 
     if (sh_strcmp(argv[0], "help") == 0) {
-        sh_puts("Built-in commands: help ls cd pwd cat cp echo stat mkdir mount umount lsusb net telnet memmap acpi keymap ps kill spawn schedtest prottest uname uptime clear vi cc ccia as ld ar shutdown\n");
+        sh_puts("Built-in commands: help ls cd pwd cat cp echo stat mkdir mount umount lsusb net telnet memmap acpi keymap ps kill spawn schedtest prottest uname uptime clear vi paint cc ccia as ld ar shutdown\n");
     } else if (sh_strcmp(argv[0], "net") == 0) {
         (void)sys_ctl(OKS_CTL_NET, (uint32_t)argc, (uint32_t)argv, 0U);
     } else if (sh_strcmp(argv[0], "telnet") == 0 || sh_strcmp(argv[0], "/bin/telnet") == 0) {
@@ -844,6 +844,11 @@ static void sh_execute_line(char *line)
         argv[0] = "/mnt/AR.ELF";
         if (sh_run_child("/mnt/AR.ELF", argv, NULL) == 127) {
             sh_puts("ar: /mnt/AR.ELF not found\n");
+        }
+    } else if (sh_strcmp(argv[0], "paint") == 0 || sh_strcmp(argv[0], "/bin/paint") == 0) {
+        argv[0] = "/mnt/PAINT.ELF";
+        if (sh_run_child("/mnt/PAINT.ELF", argv, "PID 2: /mnt/PAINT.ELF") == 127) {
+            sh_puts("paint: /mnt/PAINT.ELF not found\n");
         }
     } else if (sh_strcmp(argv[0], "ccia") == 0 || sh_strcmp(argv[0], "/bin/ccia") == 0) {
         argv[0] = "/mnt/CCIA";
