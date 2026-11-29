@@ -78,6 +78,54 @@ static int32_t tn_dns_skip_name(const uint8_t *pkt, uint32_t len, uint32_t pos)
     return -1;
 }
 
+static in_addr_t tn_get_dns_ip(void)
+{
+    char buf[256];
+    int fd;
+    ssize_t n;
+    char *p;
+
+    fd = open("/etc/resolv.conf", O_RDONLY);
+    if (fd >= 0) {
+        n = read(fd, buf, sizeof(buf) - 1U);
+        (void)close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            p = buf;
+            while (*p != '\0') {
+                char *line = p;
+                while (*p != '\0' && *p != '\n' && *p != '\r') {
+                    p++;
+                }
+                if (*p != '\0') {
+                    *p++ = '\0';
+                }
+                while (*line == ' ' || *line == '\t') {
+                    line++;
+                }
+                if (strncmp(line, "nameserver", 10U) == 0 &&
+                    (line[10] == ' ' || line[10] == '\t')) {
+                    char *ip_str = line + 10;
+                    char *end;
+                    struct in_addr addr;
+                    while (*ip_str == ' ' || *ip_str == '\t') {
+                        ip_str++;
+                    }
+                    end = ip_str;
+                    while (*end != '\0' && *end != ' ' && *end != '\t' && *end != '#') {
+                        end++;
+                    }
+                    *end = '\0';
+                    if (inet_aton(ip_str, &addr)) {
+                        return addr.s_addr;
+                    }
+                }
+            }
+        }
+    }
+    return inet_addr("10.0.2.3");
+}
+
 /* Minimal RFC 1035 UDP DNS A-record resolver over BSD sockets */
 static int tn_resolve_host(const char *host, struct in_addr *out_ip)
 {
@@ -137,7 +185,7 @@ static int tn_resolve_host(const char *host, struct in_addr *out_ip)
         return -1;
     }
 
-    dns_ip = inet_addr("10.0.2.3");
+    dns_ip = tn_get_dns_ip();
     memset(&dns_dst, 0, sizeof(dns_dst));
     dns_dst.sin_family      = AF_INET;
     dns_dst.sin_port        = htons(53U);
@@ -151,9 +199,15 @@ static int tn_resolve_host(const char *host, struct in_addr *out_ip)
 
     for (wait = 0; wait < 150; wait++) {
         ssize_t n;
+        uint16_t qdcount;
         uint16_t ancount;
         uint16_t i;
         int32_t rpos;
+
+        if (wait == 50) {
+            (void)sendto(sock, qbuf, qpos, 0,
+                         (const struct sockaddr *)&dns_dst, (socklen_t)sizeof(dns_dst));
+        }
 
         slen = (socklen_t)sizeof(src);
         n = recvfrom(sock, rbuf, sizeof(rbuf), MSG_DONTWAIT,
@@ -163,15 +217,29 @@ static int tn_resolve_host(const char *host, struct in_addr *out_ip)
             continue;
         }
         if (n < 12 || src.sin_addr.s_addr != dns_ip || src.sin_port != htons(53U) ||
-            rbuf[0] != 0x54U || rbuf[1] != 0x4EU || (rbuf[2] & 0x80U) == 0U) {
+            rbuf[0] != 0x54U || rbuf[1] != 0x4EU ||
+            (rbuf[2] & 0x80U) == 0U || (rbuf[2] & 0x78U) != 0U ||
+            (rbuf[2] & 0x02U) != 0U) {
             continue;
         }
         if ((rbuf[3] & 0x0FU) != 0U) {
             (void)close(sock);
             return -1;
         }
+        qdcount = (uint16_t)(((uint16_t)rbuf[4] << 8) | (uint16_t)rbuf[5]);
         ancount = (uint16_t)(((uint16_t)rbuf[6] << 8) | (uint16_t)rbuf[7]);
-        rpos = (int32_t)qpos;
+        rpos = 12;
+        for (i = 0U; i < qdcount && rpos >= 0 && (uint32_t)rpos < (uint32_t)n; i++) {
+            rpos = tn_dns_skip_name(rbuf, (uint32_t)n, (uint32_t)rpos);
+            if (rpos < 0 || (uint32_t)rpos + 4U > (uint32_t)n) {
+                rpos = -1;
+                break;
+            }
+            rpos += 4;
+        }
+        if (rpos < 0) {
+            continue;
+        }
         for (i = 0U; i < ancount && (uint32_t)rpos < (uint32_t)n; i++) {
             uint16_t rtype, rclass, rdlen;
             rpos = tn_dns_skip_name(rbuf, (uint32_t)n, (uint32_t)rpos);

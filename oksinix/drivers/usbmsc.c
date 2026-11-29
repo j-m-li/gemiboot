@@ -52,7 +52,10 @@ void usbmsc_reset(void)
 static void usbmsc_bot_reset(struct xhci_usb_dev *dev)
 {
     /* Bulk-Only Mass Storage Reset (class-specific request 0xFF) */
-    (void)xhci_control_transfer(dev, 0x21U, 0xFFU, 0, dev->iface_num, 0, NULL);
+    if (xhci_control_transfer(dev, 0x21U, 0xFFU, 0, dev->iface_num, 0, NULL) < 0) {
+        /* Device unresponsive or unplugged: avoid chaining extra EP0 timeouts */
+        return;
+    }
     xhci_clear_bulk_stall(dev, TRUE);
     xhci_clear_bulk_stall(dev, FALSE);
     pit_mdelay(10U);

@@ -5,6 +5,7 @@
  */
 
 #include "net.h"
+#include "vfs.h"
 #include "xhci.h"
 #include "pit.h"
 #include "io.h"
@@ -1223,6 +1224,50 @@ uint32_t net_get_dns_ip(void)
     return dns_ip_be;
 }
 
+static char *net_fmt_octet(char *p, uint32_t val)
+{
+    if (val >= 100U) {
+        *p++ = (char)('0' + (val / 100U));
+        *p++ = (char)('0' + ((val / 10U) % 10U));
+        *p++ = (char)('0' + (val % 10U));
+    } else if (val >= 10U) {
+        *p++ = (char)('0' + (val / 10U));
+        *p++ = (char)('0' + (val % 10U));
+    } else {
+        *p++ = (char)('0' + val);
+    }
+    return p;
+}
+
+static void net_sync_resolv_conf(void)
+{
+    char buf[40];
+    char *p = buf;
+    uint32_t ip;
+    int fd;
+
+    if (dns_ip_be == 0UL) {
+        return;
+    }
+    memcpy(p, "nameserver ", 11U);
+    p += 11;
+    ip = net_ntohl(dns_ip_be);
+    p = net_fmt_octet(p, (ip >> 24) & 0xFFU);
+    *p++ = '.';
+    p = net_fmt_octet(p, (ip >> 16) & 0xFFU);
+    *p++ = '.';
+    p = net_fmt_octet(p, (ip >> 8) & 0xFFU);
+    *p++ = '.';
+    p = net_fmt_octet(p, ip & 0xFFU);
+    *p++ = '\n';
+
+    fd = vfs_open("/etc/resolv.conf", VFS_O_WRONLY | VFS_O_TRUNC);
+    if (fd >= 0) {
+        (void)vfs_write(fd, buf, (uint32_t)(p - buf));
+        (void)vfs_close(fd);
+    }
+}
+
 void net_set_config(uint32_t ip_be, uint32_t mask_be, uint32_t gw_be, uint32_t dns_be)
 {
     local_ip_be   = ip_be;
@@ -1235,6 +1280,7 @@ void net_set_config(uint32_t ip_be, uint32_t mask_be, uint32_t gw_be, uint32_t d
     }
     memset(arp_cache, 0, sizeof(arp_cache));
     memset(reasm_table, 0, sizeof(reasm_table));
+    net_sync_resolv_conf();
 }
 
 static void dhcp_parse_options(const uint8_t *pkt, uint32_t len,

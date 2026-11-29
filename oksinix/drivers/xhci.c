@@ -329,7 +329,7 @@ static int xhci_wait_event_ex(uint32_t expected_type, uint8_t expected_slot,
                               uint32_t match_trb2, uint32_t match_trb3,
                               uint32_t timeout_ms, struct xhci_trb *out)
 {
-    uint32_t polls = timeout_ms * 800U; /* 50 x 20us delays per ms */
+    uint32_t polls = timeout_ms * 800U; /* 50 x 20us delays per ms (works with IF=0 and IF=1) */
     struct xhci_trb ev;
 
     if (polls < 800U) {
@@ -359,17 +359,16 @@ static int xhci_wait_event_ex(uint32_t expected_type, uint8_t expected_slot,
                     }
                     return 0;
                 }
-                /* Stale completion event from an earlier stopped/timed-out TRB: ignore */
-                continue;
+            } else {
+                xhci_dispatch_async_event(&ev);
             }
-            xhci_dispatch_async_event(&ev);
         } else {
             cpu_pause();
             if ((polls & 0x0FU) == 0U) {
                 pit_udelay(20U);
             }
-            polls--;
         }
+        polls--;
     }
     return -1;
 }

@@ -818,6 +818,7 @@ void vfs_init(void)
     const char *motd = "Welcome to Oksinix 0.2 (x86 32-bit ISO C90, Public Domain CC0)\n";
     const char *inittab = "::sysinit:/bin/init\n::respawn:/bin/sh\n";
     const char *keymap = "fr_CH\n";
+    const char *resolv = "nameserver 10.0.2.3\n";
 
     memset(nodes, 0, sizeof(nodes));
     memset(fd_table, 0, sizeof(fd_table));
@@ -842,6 +843,7 @@ void vfs_init(void)
     (void)vfs_create_file("/etc/motd", motd, (uint32_t)strlen(motd));
     (void)vfs_create_file("/etc/inittab", inittab, (uint32_t)strlen(inittab));
     (void)vfs_create_file("/etc/keymap", keymap, (uint32_t)strlen(keymap));
+    (void)vfs_create_file("/etc/resolv.conf", resolv, (uint32_t)strlen(resolv));
 
     kprintf("[VFS] Root filesystem initialized (/, /dev, /bin, /lib, /etc, /mnt, /media1..3, /tmp)\n");
 }
