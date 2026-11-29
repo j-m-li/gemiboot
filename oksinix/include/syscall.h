@@ -128,8 +128,9 @@ struct oks_dirent_user {
     uint16_t rdev_minor;
 };
 
-void    syscall_init(void);
-void    syscall_dispatch(struct isr_regs *regs);
+void     syscall_init(void);
+uint32_t syscall_get_linux_phys_base(void);
+void     syscall_dispatch(struct isr_regs *regs);
 int     linux_elf_execve(const char *path, int argc, char **argv, char **envp);
 bool_t  syscall_is_elf_running(void);
 void    syscall_handle_user_fault(struct isr_regs *regs, uint32_t cr2);

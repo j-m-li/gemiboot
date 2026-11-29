@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: CC0-1.0 */
 /*
  * Public Domain (CC0 1.0 Universal)
- * Oksinix x86 32-bit kernel - VGA Mode 12h (640x480x16) Framebuffer Driver
+ * Oksinix x86 32-bit kernel - Bootloader Linear Framebuffer Driver
  */
 
 #ifndef OKSINIX_VGA_H
@@ -10,13 +10,7 @@
 #include "types.h"
 #include "ps2.h"
 
-#define VGA_WIDTH       640
-#define VGA_HEIGHT      480
-#define VGA_FB_SIZE     (VGA_WIDTH * VGA_HEIGHT)
-#define VGA_PLANE_SIZE  ((VGA_WIDTH / 8) * VGA_HEIGHT)
-#define VGA_FB_PHYS     0x000A0000UL
-
-/* Standard 16 VGA palette indices */
+/* Standard 16-color palette indices */
 #define COLOR_BLACK         0
 #define COLOR_BLUE          1
 #define COLOR_GREEN         2
@@ -57,6 +51,8 @@ void    vga_draw_string(int32_t x, int32_t y, const char *str, uint8_t fg, uint8
 void    vga_draw_cursor(int32_t x, int32_t y, uint8_t buttons);
 void     vga_present(void);
 uint8_t *vga_get_backbuffer(void);
+uint8_t *vga_get_backbuffer_raw(void);
+void     vga_mark_dirty_range(uint32_t offset, uint32_t size);
 uint32_t vga_get_width(void);
 uint32_t vga_get_height(void);
 uint32_t vga_get_fb_size(void);

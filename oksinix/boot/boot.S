@@ -7,7 +7,8 @@
 .set MULTIBOOT_MAGIC,    0x1BADB002
 .set MULTIBOOT_ALIGN,    (1 << 0)
 .set MULTIBOOT_MEMINFO,  (1 << 1)
-.set MULTIBOOT_FLAGS,    (MULTIBOOT_ALIGN | MULTIBOOT_MEMINFO)
+.set MULTIBOOT_VIDEO,    (1 << 2)
+.set MULTIBOOT_FLAGS,    (MULTIBOOT_ALIGN | MULTIBOOT_MEMINFO | MULTIBOOT_VIDEO)
 .set MULTIBOOT_CHECKSUM, -(MULTIBOOT_MAGIC + MULTIBOOT_FLAGS)
 
 .section .multiboot, "a"
@@ -15,16 +16,17 @@
 .long MULTIBOOT_MAGIC
 .long MULTIBOOT_FLAGS
 .long MULTIBOOT_CHECKSUM
-/* Pad Multiboot header to 48 bytes (0x30) so _start stays at 0x00100030 */
+/* aout_kludge fields (unused since bit 16 is clear) */
 .long 0
 .long 0
 .long 0
 .long 0
 .long 0
+/* Preferred video mode (bit 2): linear graphics 640x480x32 (keeps _start at 0x00100030) */
 .long 0
-.long 0
-.long 0
-.long 0
+.long 640
+.long 480
+.long 32
 
 .section .bss
 .align 4096

@@ -137,15 +137,15 @@ static int32_t dev_mouse_read(struct vfs_node *node, uint32_t offset, uint32_t s
     return 0;
 }
 
-/* /dev/fb0 (29, 0) - Dynamic resolution 1-bpp-index (16-color VGA palette) framebuffer device */
+/* /dev/fb0 (29, 0) - Dynamic resolution 1-byte-index (16-color palette) framebuffer device */
 static int32_t dev_fb0_read(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buf)
 {
-    const uint8_t *fb = vga_get_backbuffer();
+    const uint8_t *fb = vga_get_backbuffer_raw();
     uint32_t fb_size = vga_get_fb_size();
     uint32_t avail;
     (void)node;
 
-    if (offset >= fb_size) {
+    if (fb == NULL || offset >= fb_size) {
         return 0;
     }
     avail = fb_size - offset;
@@ -158,12 +158,12 @@ static int32_t dev_fb0_read(struct vfs_node *node, uint32_t offset, uint32_t siz
 
 static int32_t dev_fb0_write(struct vfs_node *node, uint32_t offset, uint32_t size, const uint8_t *buf)
 {
-    uint8_t *fb = vga_get_backbuffer();
+    uint8_t *fb = vga_get_backbuffer_raw();
     uint32_t fb_size = vga_get_fb_size();
     uint32_t avail;
     (void)node;
 
-    if (offset >= fb_size) {
+    if (fb == NULL || offset >= fb_size) {
         return 0;
     }
     avail = fb_size - offset;
@@ -171,6 +171,7 @@ static int32_t dev_fb0_write(struct vfs_node *node, uint32_t offset, uint32_t si
         size = avail;
     }
     memcpy(&fb[offset], buf, size);
+    vga_mark_dirty_range(offset, size);
     vga_present();
     return (int32_t)size;
 }

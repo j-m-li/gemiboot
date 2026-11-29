@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: CC0-1.0 */
 /*
  * Public Domain (CC0 1.0 Universal)
- * Oksinix x86 32-bit kernel - Graphical VGA 640x480 Console & Desktop UI
+ * Oksinix x86 32-bit kernel - Graphical Framebuffer Console & Desktop UI
  */
 
 #include "console.h"
@@ -62,6 +62,19 @@ static char *fmt_hex8(char *dst, uint8_t val)
     *dst++ = 'x';
     *dst++ = hex[(val >> 4) & 0x0FU];
     *dst++ = hex[val & 0x0FU];
+    *dst = '\0';
+    return dst;
+}
+
+static char *fmt_hex32(char *dst, uint32_t val)
+{
+    const char *hex = "0123456789ABCDEF";
+    int i;
+    *dst++ = '0';
+    *dst++ = 'x';
+    for (i = 7; i >= 0; i--) {
+        *dst++ = hex[(val >> (i * 4)) & 0x0FU];
+    }
     *dst = '\0';
     return dst;
 }
@@ -340,9 +353,27 @@ void console_set_status(const char *proc_status, uint8_t last_scancode)
 void console_refresh(void)
 {
     struct mouse_state ms;
+    struct fb_info fbi;
     char status_line[96];
     char *p;
     int32_t r, c;
+    int32_t fb_w, fb_h;
+    int32_t bar_y, panel_y, panel_w, con_h;
+
+    vga_get_fb_info(&fbi);
+    if (fbi.width == 0U || fbi.height == 0U) {
+        return;
+    }
+
+    fb_w    = (int32_t)fbi.width;
+    fb_h    = (int32_t)fbi.height;
+    bar_y   = fb_h - 18;
+    panel_y = fb_h - 84;
+    if (panel_y < 19) {
+        panel_y = 19;
+    }
+    panel_w = (fb_w > 20) ? (fb_w - 20) : fb_w;
+    con_h   = panel_y - 19;
 
     mouse_get_state(&ms);
 
@@ -350,20 +381,34 @@ void console_refresh(void)
     vga_clear(COLOR_BLUE);
 
     /* Top title bar */
-    vga_fill_rect(0, 0, VGA_WIDTH, 18, COLOR_DARK_GRAY);
-    vga_draw_line(0, 18, VGA_WIDTH - 1, 18, COLOR_WHITE);
-    vga_draw_string(10, 5, "OKSINIX x86-32 C90 Kernel (CC0) - VGA 640x480 Mode 12h",
-                    COLOR_YELLOW, COLOR_DARK_GRAY, TRUE);
+    vga_fill_rect(0, 0, fb_w, 18, COLOR_DARK_GRAY);
+    vga_draw_line(0, 18, fb_w - 1, 18, COLOR_WHITE);
+    p = status_line;
+    p = fmt_str(p, "OKSINIX x86-32 C90 Kernel (CC0) - Framebuffer ");
+    p = fmt_int(p, fb_w);
+    p = fmt_str(p, "x");
+    p = fmt_int(p, fb_h);
+    p = fmt_str(p, "x");
+    p = fmt_int(p, (int32_t)fbi.bpp);
+    vga_draw_string(10, 5, status_line, COLOR_YELLOW, COLOR_DARK_GRAY, TRUE);
 
-    /* Borderless 80x25 console window (/dev/console - full 640px width) */
-    vga_fill_rect(0, 19, VGA_WIDTH, 377, COLOR_BLACK);
+    /* Borderless 80x25 console window (/dev/console) */
+    if (con_h > 0) {
+        vga_fill_rect(0, 19, fb_w, con_h, COLOR_BLACK);
+    }
 
     /* Render terminal character grid (80 cols x 25 rows) */
     for (r = 0; r < CON_ROWS; r++) {
         int32_t py = 24 + r * CON_CELL_H;
+        if (py + 9 > panel_y) {
+            break;
+        }
         for (c = 0; c < CON_COLS; c++) {
             int32_t px = c * CON_CELL_W;
             char ch = con_grid[r][c];
+            if (px + CON_CELL_W > fb_w) {
+                break;
+            }
             if (con_hl[r][c] != 0) {
                 vga_fill_rect(px, py, CON_CELL_W, 9, COLOR_LIGHT_GREEN);
                 if (ch != ' ' && ch != '\0') {
@@ -377,15 +422,20 @@ void console_refresh(void)
 
     /* Terminal text cursor */
     if (con_row >= 0 && con_row < CON_ROWS && con_col >= 0 && con_col < CON_COLS) {
-        vga_fill_rect(con_col * CON_CELL_W, 24 + con_row * CON_CELL_H + 8,
-                      CON_CELL_W - 1, 2, COLOR_LIGHT_GREEN);
+        int32_t cy = 24 + con_row * CON_CELL_H + 8;
+        if (cy + 2 <= panel_y) {
+            vga_fill_rect(con_col * CON_CELL_W, cy,
+                          CON_CELL_W - 1, 2, COLOR_LIGHT_GREEN);
+        }
     }
 
     /* Hardware & VFS Status Panel */
-    vga_fill_rect(10, 396, 620, 58, COLOR_LIGHT_GRAY);
-    vga_draw_rect(10, 396, 620, 58, COLOR_WHITE);
-    vga_fill_rect(11, 397, 618, 13, COLOR_DARK_GRAY);
-    vga_draw_string(16, 400, "System & Device Status (/dev/kbd IRQ1, /dev/mouse IRQ12, /dev/fb0)",
+    vga_fill_rect(10, panel_y, panel_w, 58, COLOR_LIGHT_GRAY);
+    vga_draw_rect(10, panel_y, panel_w, 58, COLOR_WHITE);
+    if (panel_w > 2) {
+        vga_fill_rect(11, panel_y + 1, panel_w - 2, 13, COLOR_DARK_GRAY);
+    }
+    vga_draw_string(16, panel_y + 4, "System & Device Status (/dev/kbd IRQ1, /dev/mouse IRQ12, /dev/fb0)",
                     COLOR_WHITE, COLOR_DARK_GRAY, TRUE);
 
     /* Line 1 of status panel */
@@ -394,7 +444,7 @@ void console_refresh(void)
     p = fmt_str(p, con_proc_info);
     p = fmt_str(p, "   Last Scancode: ");
     p = fmt_hex8(p, con_last_scancode);
-    vga_draw_string(16, 416, status_line, COLOR_BLACK, COLOR_LIGHT_GRAY, TRUE);
+    vga_draw_string(16, panel_y + 20, status_line, COLOR_BLACK, COLOR_LIGHT_GRAY, TRUE);
 
     /* Line 2 of status panel: Mouse coordinates + buttons */
     p = status_line;
@@ -404,26 +454,35 @@ void console_refresh(void)
     p = fmt_int(p, ms.y);
     p = fmt_str(p, " Pkts=");
     p = fmt_int(p, (int32_t)ms.packets);
-    vga_draw_string(16, 434, status_line, COLOR_BLACK, COLOR_LIGHT_GRAY, TRUE);
+    vga_draw_string(16, panel_y + 38, status_line, COLOR_BLACK, COLOR_LIGHT_GRAY, TRUE);
 
-    vga_draw_string(370, 434, "Buttons:", COLOR_BLACK, COLOR_LIGHT_GRAY, TRUE);
-    vga_fill_rect(440, 432, 32, 12, (ms.buttons & MOUSE_BTN_LEFT)   ? COLOR_LIGHT_RED   : COLOR_DARK_GRAY);
-    vga_draw_string(452, 434, "L", COLOR_WHITE, 0, TRUE);
-    vga_fill_rect(478, 432, 32, 12, (ms.buttons & MOUSE_BTN_MIDDLE) ? COLOR_YELLOW      : COLOR_DARK_GRAY);
-    vga_draw_string(490, 434, "M", COLOR_BLACK, 0, TRUE);
-    vga_fill_rect(516, 432, 32, 12, (ms.buttons & MOUSE_BTN_RIGHT)  ? COLOR_LIGHT_GREEN : COLOR_DARK_GRAY);
-    vga_draw_string(528, 434, "R", COLOR_WHITE, 0, TRUE);
+    vga_draw_string(370, panel_y + 38, "Buttons:", COLOR_BLACK, COLOR_LIGHT_GRAY, TRUE);
+    vga_fill_rect(440, panel_y + 36, 32, 12, (ms.buttons & MOUSE_BTN_LEFT)   ? COLOR_LIGHT_RED   : COLOR_DARK_GRAY);
+    vga_draw_string(452, panel_y + 38, "L", COLOR_WHITE, 0, TRUE);
+    vga_fill_rect(478, panel_y + 36, 32, 12, (ms.buttons & MOUSE_BTN_MIDDLE) ? COLOR_YELLOW      : COLOR_DARK_GRAY);
+    vga_draw_string(490, panel_y + 38, "M", COLOR_BLACK, 0, TRUE);
+    vga_fill_rect(516, panel_y + 36, 32, 12, (ms.buttons & MOUSE_BTN_RIGHT)  ? COLOR_LIGHT_GREEN : COLOR_DARK_GRAY);
+    vga_draw_string(528, panel_y + 38, "R", COLOR_WHITE, 0, TRUE);
 
     /* Bottom status bar */
-    vga_fill_rect(0, 462, VGA_WIDTH, 18, COLOR_DARK_GRAY);
-    vga_draw_string(10, 467,
-                    "VGA 640x480x16 @ 0xA0000 | VFS: / /dev /bin /etc /tmp | Ready",
+    vga_fill_rect(0, bar_y, fb_w, 18, COLOR_DARK_GRAY);
+    p = status_line;
+    p = fmt_str(p, "FB ");
+    p = fmt_int(p, fb_w);
+    p = fmt_str(p, "x");
+    p = fmt_int(p, fb_h);
+    p = fmt_str(p, "x");
+    p = fmt_int(p, (int32_t)fbi.bpp);
+    p = fmt_str(p, " @ ");
+    p = fmt_hex32(p, fbi.phys_addr);
+    p = fmt_str(p, " | VFS: / /dev /bin /etc /tmp | Ready");
+    vga_draw_string(10, bar_y + 5, status_line,
                     COLOR_LIGHT_CYAN, COLOR_DARK_GRAY, TRUE);
 
     /* Draw mouse cursor on top */
     vga_draw_cursor(ms.x, ms.y, ms.buttons);
 
-    /* Flush to VGA VRAM */
+    /* Flush to framebuffer */
     vga_present();
 }
 

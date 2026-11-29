@@ -63,6 +63,7 @@ extern int __oksinix_int80(unsigned int nr,
 #define __NR_nanosleep     162U
 #define __NR_rt_sigaction  174U
 #define __NR_getcwd        183U
+#define __NR_mmap2         192U
 #define __NR_stat64        195U
 #define __NR_lstat64       196U
 #define __NR_fstat64       197U

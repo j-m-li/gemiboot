@@ -52,7 +52,14 @@ static void parse_multiboot_info(uint32_t mbi_addr)
 
 static int run_vga_selftest(void)
 {
+    struct fb_info fbi;
     uint8_t p_bg, p_rect, p_vram_bg, p_vram_rect;
+
+    vga_get_fb_info(&fbi);
+    if (!fbi.is_lfb || fbi.width < 32U || fbi.height < 32U) {
+        kprintf("[TEST] Framebuffer self-test skipped (no active bootloader framebuffer)\n");
+        return 0;
+    }
 
     vga_clear(COLOR_BLUE);
     vga_fill_rect(10, 10, 20, 20, COLOR_LIGHT_RED);
@@ -65,13 +72,15 @@ static int run_vga_selftest(void)
 
     if (p_bg != COLOR_BLUE || p_rect != COLOR_LIGHT_RED ||
         p_vram_bg != COLOR_BLUE || p_vram_rect != COLOR_LIGHT_RED) {
-        kprintf("[TEST] VGA 640x480 framebuffer self-test FAILED (bg=%u/%u rect=%u/%u)\n",
+        kprintf("[TEST] Framebuffer %ux%ux%u self-test FAILED (bg=%u/%u rect=%u/%u)\n",
+                fbi.width, fbi.height, (uint32_t)fbi.bpp,
                 (uint32_t)p_bg, (uint32_t)p_vram_bg,
                 (uint32_t)p_rect, (uint32_t)p_vram_rect);
         return -1;
     }
 
-    kprintf("[TEST] VGA 640x480 framebuffer self-test PASSED (VRAM 0xA0000 4-plane verified)\n");
+    kprintf("[TEST] Framebuffer %ux%ux%u self-test PASSED (LFB 0x%08x verified)\n",
+            fbi.width, fbi.height, (uint32_t)fbi.bpp, fbi.phys_addr);
     return 0;
 }
 

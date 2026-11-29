@@ -78,25 +78,34 @@ static void *heap_grow(unsigned int total_bytes)
     if ((cur & 15U) != 0U) {
         unsigned int aligned = (cur + 15U) & ~15U;
         got = (unsigned int)__oksinix_int80(__NR_brk, aligned, 0U, 0U, 0U, 0U);
-        if (got < aligned) {
-            errno = ENOMEM;
-            return NULL;
+        if (got >= aligned) {
+            cur = aligned;
+            g_brk_cur = aligned;
         }
-        cur = aligned;
-        g_brk_cur = aligned;
     }
     req = cur + total_bytes;
-    if (req < cur) {
-        errno = ENOMEM;
-        return NULL;
+    if (req >= cur) {
+        got = (unsigned int)__oksinix_int80(__NR_brk, req, 0U, 0U, 0U, 0U);
+        if (got >= req) {
+            g_brk_cur = got;
+            return (void *)(uintptr_t)cur;
+        }
     }
-    got = (unsigned int)__oksinix_int80(__NR_brk, req, 0U, 0U, 0U, 0U);
-    if (got < req) {
-        errno = ENOMEM;
-        return NULL;
+
+    /* Fallback to anonymous mmap2 when brk reaches LINUX_BRK_MAX */
+    {
+        unsigned int map_len = (total_bytes + 4095U) & ~4095U;
+        int mret = __oksinix_int80(__NR_mmap2, 0U, map_len,
+                                   3U /* PROT_READ|PROT_WRITE */,
+                                   0x22U /* MAP_PRIVATE|MAP_ANONYMOUS */,
+                                   (unsigned int)(-1));
+        if (mret >= 0 || mret < -4095) {
+            return (void *)(uintptr_t)(unsigned int)mret;
+        }
     }
-    g_brk_cur = got;
-    return (void *)(uintptr_t)cur;
+
+    errno = ENOMEM;
+    return NULL;
 }
 
 void *malloc(size_t size)

@@ -4,8 +4,9 @@
  * Oksinix - Ring-3 Dynamic Framebuffer (/dev/fb0) & Mouse (/dev/mouse) Paint Demo
  *
  * Built with Oksinix cc.elf and linked against user/libc.a.
- * Queries /dev/fb0 dimensions dynamically via FBIOGET_VSCREENINFO and allocates
- * canvas/display buffers at runtime.
+ * Queries /dev/fb0 dimensions dynamically via FBIOGET_VSCREENINFO and stores
+ * the canvas as 4-bit packed nibbles (2 pixels/byte) with optional 2-slab
+ * allocation so any resolution from 640x480 up to 4K (3840x2160) works cleanly.
  *
  * Controls:
  *   Left button drag   - Draw freehand strokes (or straight lines in LINE mode)
@@ -24,8 +25,12 @@
 #include <sys/ioctl.h>
 #include <linux/fb.h>
 
-#define TOOLBAR_H   28
-#define STATUS_H    16
+#define TOOLBAR_H      28
+#define STATUS_H       16
+#define CURSOR_W       8
+#define CURSOR_H       12
+#define MAX_PREVIEW_PX 16384
+#define BLIT_BUF_BYTES 32768
 
 /* Standard 16-color VGA palette indices */
 #define COL_BLACK         0
@@ -67,6 +72,12 @@ struct ok_key_event {
     int     ctrl;
     int     alt;
     int     extended;
+};
+
+struct saved_px {
+    int16_t x;
+    int16_t y;
+    uint8_t col;
 };
 
 /* Exact 16-color VGA RGB palette matching drivers/vga.c (scaled 0..63 -> 0..255) */
@@ -146,23 +157,78 @@ static const struct glyph5x7 font5x7[] = {
     { '\0', { 0, 0, 0, 0, 0, 0, 0 } }
 };
 
-/* Dynamic framebuffer dimensions and buffers queried from /dev/fb0 */
+/* Dynamic framebuffer dimensions & 4-bit packed canvas (up to 2 slabs for 4K+) */
 static int      fb_w = 0;
 static int      fb_h = 0;
-static size_t   fb_size = 0U;
+static int      packed_stride = 0;
 static int      canvas_y0 = TOOLBAR_H;
 static int      canvas_y1 = 0;
-static uint8_t *canvas_fb = NULL;
-static uint8_t *display_fb = NULL;
+static int      slab_split_y = 0;
+static uint8_t *canvas_slab0 = NULL;
+static uint8_t *canvas_slab1 = NULL;
+static uint8_t  blit_buf[BLIT_BUF_BYTES];
 
-static void put_px(uint8_t *fb, int x, int y, uint8_t col)
+/* Save-under buffers for non-destructive cursor and rubber-band line preview */
+static uint8_t         cursor_under[CURSOR_W * CURSOR_H];
+static struct saved_px preview_saved[MAX_PREVIEW_PX];
+static int             preview_count = 0;
+
+/* Dirty scanline tracking for fast partial /dev/fb0 blits */
+static int dirty_y0 = 0;
+static int dirty_y1 = -1;
+
+static uint8_t *canvas_row(int y)
 {
-    if (x >= 0 && x < fb_w && y >= 0 && y < fb_h) {
-        fb[y * fb_w + x] = col;
+    if (canvas_slab1 != NULL && y >= slab_split_y) {
+        return canvas_slab1 + (size_t)(y - slab_split_y) * (size_t)packed_stride;
+    }
+    return canvas_slab0 + (size_t)y * (size_t)packed_stride;
+}
+
+static uint8_t get_px(int x, int y)
+{
+    uint8_t b;
+    if (x < 0 || x >= fb_w || y < 0 || y >= fb_h) {
+        return 0U;
+    }
+    b = canvas_row(y)[x >> 1];
+    return ((x & 1) == 0) ? (uint8_t)((b >> 4) & 0x0FU) : (uint8_t)(b & 0x0FU);
+}
+
+static void put_px(int x, int y, uint8_t col)
+{
+    uint8_t *p;
+    if (x < 0 || x >= fb_w || y < 0 || y >= fb_h) {
+        return;
+    }
+    p = &canvas_row(y)[x >> 1];
+    if ((x & 1) == 0) {
+        *p = (uint8_t)((*p & 0x0FU) | ((col & 0x0FU) << 4));
+    } else {
+        *p = (uint8_t)((*p & 0xF0U) | (col & 0x0FU));
     }
 }
 
-static void put_canvas_px(uint8_t *fb, int x, int y, uint8_t col, int thick)
+static void mark_rows_dirty(int y0, int y1)
+{
+    if (y0 > y1) {
+        int tmp = y0;
+        y0 = y1;
+        y1 = tmp;
+    }
+    if (y0 < 0) y0 = 0;
+    if (y1 >= fb_h) y1 = fb_h - 1;
+    if (y0 > y1) return;
+    if (dirty_y0 > dirty_y1) {
+        dirty_y0 = y0;
+        dirty_y1 = y1;
+    } else {
+        if (y0 < dirty_y0) dirty_y0 = y0;
+        if (y1 > dirty_y1) dirty_y1 = y1;
+    }
+}
+
+static void put_canvas_px(int x, int y, uint8_t col, int thick, int save_preview)
 {
     int dy, dx;
     int r = (thick > 1) ? 1 : 0;
@@ -171,40 +237,69 @@ static void put_canvas_px(uint8_t *fb, int x, int y, uint8_t col, int thick)
             int px = x + dx;
             int py = y + dy;
             if (px >= 0 && px < fb_w && py >= canvas_y0 && py <= canvas_y1) {
-                fb[py * fb_w + px] = col;
+                if (save_preview && preview_count < MAX_PREVIEW_PX) {
+                    preview_saved[preview_count].x = (int16_t)px;
+                    preview_saved[preview_count].y = (int16_t)py;
+                    preview_saved[preview_count].col = get_px(px, py);
+                    preview_count++;
+                }
+                put_px(px, py, col);
             }
         }
     }
 }
 
-static void fill_rect(uint8_t *fb, int x, int y, int w, int h, uint8_t col)
+static void fill_rect(int x, int y, int w, int h, uint8_t col)
 {
-    int j;
+    int j, i;
+    uint8_t pair = (uint8_t)(((col & 0x0FU) << 4) | (col & 0x0FU));
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
     if (x + w > fb_w) w = fb_w - x;
     if (y + h > fb_h) h = fb_h - y;
     if (w <= 0 || h <= 0) return;
+
+    if (x == 0 && w == fb_w) {
+        for (j = 0; j < h; j++) {
+            memset(canvas_row(y + j), (int)pair, (size_t)packed_stride);
+        }
+        return;
+    }
     for (j = 0; j < h; j++) {
-        memset(&fb[(y + j) * fb_w + x], (int)col, (size_t)w);
+        int py = y + j;
+        int x_end = x + w;
+        int cur = x;
+        if ((cur & 1) != 0 && cur < x_end) {
+            put_px(cur, py, col);
+            cur++;
+        }
+        if (cur + 1 < x_end) {
+            int pairs = (x_end - cur) >> 1;
+            memset(&canvas_row(py)[cur >> 1], (int)pair, (size_t)pairs);
+            cur += pairs * 2;
+        }
+        for (i = cur; i < x_end; i++) {
+            put_px(i, py, col);
+        }
     }
 }
 
-static void draw_rect(uint8_t *fb, int x, int y, int w, int h, uint8_t col)
+static void draw_rect(int x, int y, int w, int h, uint8_t col)
 {
     int i;
     for (i = 0; i < w; i++) {
-        put_px(fb, x + i, y, col);
-        put_px(fb, x + i, y + h - 1, col);
+        put_px(x + i, y, col);
+        put_px(x + i, y + h - 1, col);
     }
     for (i = 0; i < h; i++) {
-        put_px(fb, x, y + i, col);
-        put_px(fb, x + w - 1, y + i, col);
+        put_px(x, y + i, col);
+        put_px(x + w - 1, y + i, col);
     }
 }
 
 /* Bresenham integer line rasterizer clipped to the canvas region */
-static void draw_line_canvas(uint8_t *fb, int x0, int y0, int x1, int y1, uint8_t col, int thick)
+static void draw_line_canvas(int x0, int y0, int x1, int y1,
+                             uint8_t col, int thick, int save_preview)
 {
     int dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
     int dy = (y1 > y0) ? (y1 - y0) : (y0 - y1);
@@ -212,8 +307,10 @@ static void draw_line_canvas(uint8_t *fb, int x0, int y0, int x1, int y1, uint8_
     int sy = (y0 < y1) ? 1 : -1;
     int err = dx - dy;
 
+    mark_rows_dirty(y0 - 2, y1 + 2);
+
     for (;;) {
-        put_canvas_px(fb, x0, y0, col, thick);
+        put_canvas_px(x0, y0, col, thick, save_preview);
         if (x0 == x1 && y0 == y1) {
             break;
         }
@@ -231,7 +328,16 @@ static void draw_line_canvas(uint8_t *fb, int x0, int y0, int x1, int y1, uint8_
     }
 }
 
-static void draw_char(uint8_t *fb, int x, int y, char ch, uint8_t fg)
+static void restore_preview_line(void)
+{
+    int i;
+    for (i = preview_count - 1; i >= 0; i--) {
+        put_px((int)preview_saved[i].x, (int)preview_saved[i].y, preview_saved[i].col);
+    }
+    preview_count = 0;
+}
+
+static void draw_char(int x, int y, char ch, uint8_t fg)
 {
     int i, row, col;
     if (ch >= 'a' && ch <= 'z') {
@@ -243,7 +349,7 @@ static void draw_char(uint8_t *fb, int x, int y, char ch, uint8_t fg)
                 uint8_t bits = font5x7[i].rows[row];
                 for (col = 0; col < 5; col++) {
                     if ((bits & (uint8_t)(0x10U >> col)) != 0U) {
-                        put_px(fb, x + col, y + row, fg);
+                        put_px(x + col, y + row, fg);
                     }
                 }
             }
@@ -252,68 +358,87 @@ static void draw_char(uint8_t *fb, int x, int y, char ch, uint8_t fg)
     }
 }
 
-static void draw_text(uint8_t *fb, int x, int y, const char *s, uint8_t fg)
+static void draw_text(int x, int y, const char *s, uint8_t fg)
 {
     while (*s != '\0') {
-        draw_char(fb, x, y, *s, fg);
+        draw_char(x, y, *s, fg);
         x += 6;
         s++;
     }
 }
 
-static void draw_button(uint8_t *fb, int x, int y, int w, int h,
+static void draw_button(int x, int y, int w, int h,
                         const char *label, uint8_t bg, uint8_t fg, int active)
 {
-    fill_rect(fb, x, y, w, h, bg);
-    draw_rect(fb, x, y, w, h, active ? COL_YELLOW : COL_WHITE);
-    draw_text(fb, x + 5, y + 6, label, fg);
+    fill_rect(x, y, w, h, bg);
+    draw_rect(x, y, w, h, active ? COL_YELLOW : COL_WHITE);
+    draw_text(x + 5, y + 6, label, fg);
 }
 
-static void draw_ui(uint8_t *fb, uint8_t active_col, int line_mode, int brush_sz,
-                    int mx, int my, const char *status_msg)
+static void draw_toolbar(uint8_t active_col, int line_mode, int brush_sz)
 {
     int c;
-    char info[128];
+    fill_rect(0, 0, fb_w, TOOLBAR_H, COL_DARK_GRAY);
+    fill_rect(0, TOOLBAR_H - 1, fb_w, 1, COL_BLACK);
 
-    /* Top toolbar background */
-    fill_rect(fb, 0, 0, fb_w, TOOLBAR_H, COL_DARK_GRAY);
-    fill_rect(fb, 0, TOOLBAR_H - 1, fb_w, 1, COL_BLACK);
-
-    /* 16 color swatches: x = 4 + c * 20, width 18, height 20 */
     for (c = 0; c < 16; c++) {
         int sx = 4 + c * 20;
-        fill_rect(fb, sx, 4, 18, 20, (uint8_t)c);
+        fill_rect(sx, 4, 18, 20, (uint8_t)c);
         if ((uint8_t)c == active_col) {
-            draw_rect(fb, sx, 4, 18, 20, (c == COL_YELLOW || c == COL_WHITE) ? COL_RED : COL_YELLOW);
-            draw_rect(fb, sx + 1, 5, 16, 18, COL_WHITE);
+            draw_rect(sx, 4, 18, 20, (c == COL_YELLOW || c == COL_WHITE) ? COL_RED : COL_YELLOW);
+            draw_rect(sx + 1, 5, 16, 18, COL_WHITE);
         } else {
-            draw_rect(fb, sx, 4, 18, 20, COL_BLACK);
+            draw_rect(sx, 4, 18, 20, COL_BLACK);
         }
     }
 
-    /* Tool buttons */
-    draw_button(fb, 332, 4, 52, 20, line_mode ? "LINE" : "FREE",
+    draw_button(332, 4, 52, 20, line_mode ? "LINE" : "FREE",
                 line_mode ? COL_BLUE : COL_LIGHT_GRAY,
                 line_mode ? COL_WHITE : COL_BLACK, line_mode);
-    draw_button(fb, 390, 4, 40, 20, (brush_sz > 1) ? "3PX" : "1PX",
+    draw_button(390, 4, 40, 20, (brush_sz > 1) ? "3PX" : "1PX",
                 COL_LIGHT_GRAY, COL_BLACK, brush_sz > 1);
-    draw_button(fb, 436, 4, 44, 20, "CLR", COL_BROWN, COL_WHITE, 0);
-    draw_button(fb, 486, 4, 52, 20, "SAVE", COL_GREEN, COL_WHITE, 0);
-    draw_button(fb, 544, 4, 52, 20, "QUIT", COL_RED, COL_WHITE, 0);
+    draw_button(436, 4, 44, 20, "CLR", COL_BROWN, COL_WHITE, 0);
+    draw_button(486, 4, 52, 20, "SAVE", COL_GREEN, COL_WHITE, 0);
+    draw_button(544, 4, 52, 20, "QUIT", COL_RED, COL_WHITE, 0);
+    mark_rows_dirty(0, TOOLBAR_H - 1);
+}
 
-    /* Bottom status bar */
-    fill_rect(fb, 0, fb_h - STATUS_H, fb_w, STATUS_H, COL_BLUE);
-    fill_rect(fb, 0, fb_h - STATUS_H, fb_w, 1, COL_WHITE);
+static void draw_status_bar(uint8_t active_col, int line_mode,
+                            int mx, int my, const char *status_msg)
+{
+    char info[128];
+    fill_rect(0, fb_h - STATUS_H, fb_w, STATUS_H, COL_BLUE);
+    fill_rect(0, fb_h - STATUS_H, fb_w, 1, COL_WHITE);
     sprintf(info, "%dx%d POS:(%3d,%3d) COL:%2u %s %s",
             fb_w, fb_h, mx, my, (unsigned int)active_col,
             line_mode ? "LINE" : "FREE",
             status_msg);
-    draw_text(fb, 6, fb_h - STATUS_H + 5, info, COL_WHITE);
+    draw_text(6, fb_h - STATUS_H + 5, info, COL_WHITE);
 }
 
-static void draw_cursor(uint8_t *fb, int x, int y, uint8_t buttons)
+static void save_cursor_under(int x, int y)
 {
-    static const char *const arrow[12] = {
+    int r, c;
+    for (r = 0; r < CURSOR_H; r++) {
+        for (c = 0; c < CURSOR_W; c++) {
+            cursor_under[r * CURSOR_W + c] = get_px(x + c, y + r);
+        }
+    }
+}
+
+static void restore_cursor_under(int x, int y)
+{
+    int r, c;
+    for (r = 0; r < CURSOR_H; r++) {
+        for (c = 0; c < CURSOR_W; c++) {
+            put_px(x + c, y + r, cursor_under[r * CURSOR_W + c]);
+        }
+    }
+}
+
+static void draw_cursor_overlay(int x, int y, uint8_t buttons)
+{
+    static const char *const arrow[CURSOR_H] = {
         "X.......",
         "XX......",
         "XOX.....",
@@ -329,15 +454,56 @@ static void draw_cursor(uint8_t *fb, int x, int y, uint8_t buttons)
     };
     int r, c;
     uint8_t fill = (buttons != 0U) ? COL_YELLOW : COL_WHITE;
-    for (r = 0; r < 12; r++) {
-        for (c = 0; c < 8; c++) {
+    for (r = 0; r < CURSOR_H; r++) {
+        for (c = 0; c < CURSOR_W; c++) {
             char ch = arrow[r][c];
             if (ch == 'X') {
-                put_px(fb, x + c, y + r, COL_BLACK);
+                put_px(x + c, y + r, COL_BLACK);
             } else if (ch == 'O') {
-                put_px(fb, x + c, y + r, fill);
+                put_px(x + c, y + r, fill);
             }
         }
+    }
+}
+
+/* Unpack 4-bit packed rows [y0..y1] in batched chunks into /dev/fb0 */
+static void blit_rows(int fb_fd, int y0, int y1)
+{
+    int max_rows;
+    int y;
+
+    if (y0 < 0) y0 = 0;
+    if (y1 >= fb_h) y1 = fb_h - 1;
+    if (y0 > y1 || fb_w <= 0) return;
+
+    max_rows = BLIT_BUF_BYTES / fb_w;
+    if (max_rows < 1) max_rows = 1;
+
+    y = y0;
+    while (y <= y1) {
+        int n = y1 - y + 1;
+        int r, x;
+        size_t off;
+        if (n > max_rows) n = max_rows;
+
+        for (r = 0; r < n; r++) {
+            const uint8_t *src = canvas_row(y + r);
+            uint8_t *dst = &blit_buf[(size_t)r * (size_t)fb_w];
+            int pairs = fb_w >> 1;
+            for (x = 0; x < pairs; x++) {
+                uint8_t b = src[x];
+                dst[x * 2]     = (uint8_t)((b >> 4) & 0x0FU);
+                dst[x * 2 + 1] = (uint8_t)(b & 0x0FU);
+            }
+            if ((fb_w & 1) != 0) {
+                dst[fb_w - 1] = (uint8_t)((src[pairs] >> 4) & 0x0FU);
+            }
+        }
+
+        off = (size_t)y * (size_t)fb_w;
+        (void)lseek(fb_fd, (off_t)off, SEEK_SET);
+        (void)write(fb_fd, blit_buf, (size_t)n * (size_t)fb_w);
+        y += n;
     }
 }
 
@@ -356,24 +522,21 @@ static void write_u32_le(uint8_t *p, uint32_t v)
 }
 
 /* Save dynamic fb_w x fb_h 4-bit (16-color VGA palette) Windows BMP */
-static int save_bmp(const char *path, const uint8_t *fb, uint32_t *out_bytes)
+static int save_bmp(const char *path, uint32_t *out_bytes)
 {
     FILE *fp;
     uint8_t hdr[14 + 40 + 64];
-    uint8_t *row_buf;
-    int y, x, i;
-    uint32_t row_stride = (uint32_t)((((fb_w + 1) / 2) + 3) & ~3);
-    uint32_t img_size = row_stride * (uint32_t)fb_h;
+    uint8_t pad_zeros[4];
+    int y, i;
+    uint32_t bmp_stride = (uint32_t)((packed_stride + 3) & ~3);
+    uint32_t pad_len = bmp_stride - (uint32_t)packed_stride;
+    uint32_t img_size = bmp_stride * (uint32_t)fb_h;
     uint32_t file_size = 118U + img_size;
 
-    row_buf = (uint8_t *)malloc((size_t)row_stride);
-    if (row_buf == NULL) {
-        return -1;
-    }
+    pad_zeros[0] = 0U; pad_zeros[1] = 0U; pad_zeros[2] = 0U; pad_zeros[3] = 0U;
 
     fp = fopen(path, "wb");
     if (fp == NULL) {
-        free(row_buf);
         return -1;
     }
 
@@ -408,27 +571,21 @@ static int save_bmp(const char *path, const uint8_t *fb, uint32_t *out_bytes)
 
     if (fwrite(hdr, 1U, sizeof(hdr), fp) != sizeof(hdr)) {
         fclose(fp);
-        free(row_buf);
         return -1;
     }
 
-    /* BMP pixel rows are stored bottom-up, 2 pixels per byte (high nibble first) */
+    /* Packed 4-bit rows match 4-bit BMP layout directly (written bottom-up) */
     for (y = fb_h - 1; y >= 0; y--) {
-        const uint8_t *src = &fb[y * fb_w];
-        memset(row_buf, 0, (size_t)row_stride);
-        for (x = 0; x < fb_w; x += 2) {
-            uint8_t hi = (uint8_t)(src[x] & 0x0FU);
-            uint8_t lo = (x + 1 < fb_w) ? (uint8_t)(src[x + 1] & 0x0FU) : 0U;
-            row_buf[x >> 1] = (uint8_t)((hi << 4) | lo);
-        }
-        if (fwrite(row_buf, 1U, (size_t)row_stride, fp) != (size_t)row_stride) {
+        if (fwrite(canvas_row(y), 1U, (size_t)packed_stride, fp) != (size_t)packed_stride) {
             fclose(fp);
-            free(row_buf);
+            return -1;
+        }
+        if (pad_len > 0U && fwrite(pad_zeros, 1U, (size_t)pad_len, fp) != (size_t)pad_len) {
+            fclose(fp);
             return -1;
         }
     }
 
-    free(row_buf);
     if (fclose(fp) != 0) {
         return -1;
     }
@@ -440,22 +597,8 @@ static int save_bmp(const char *path, const uint8_t *fb, uint32_t *out_bytes)
 
 static void clear_canvas(void)
 {
-    fill_rect(canvas_fb, 0, canvas_y0, fb_w, canvas_y1 - canvas_y0 + 1, COL_WHITE);
-}
-
-static void present_fb(int fb_fd, uint8_t active_col, int line_mode, int brush_sz,
-                       int mx, int my, uint8_t buttons,
-                       int preview_active, int px0, int py0, int px1, int py1,
-                       const char *status_msg)
-{
-    memcpy(display_fb, canvas_fb, fb_size);
-    if (preview_active) {
-        draw_line_canvas(display_fb, px0, py0, px1, py1, active_col, brush_sz);
-    }
-    draw_ui(display_fb, active_col, line_mode, brush_sz, mx, my, status_msg);
-    draw_cursor(display_fb, mx, my, buttons);
-    (void)lseek(fb_fd, 0L, SEEK_SET);
-    (void)write(fb_fd, display_fb, fb_size);
+    fill_rect(0, canvas_y0, fb_w, canvas_y1 - canvas_y0 + 1, COL_WHITE);
+    mark_rows_dirty(canvas_y0, canvas_y1);
 }
 
 static void log_serial(const char *msg)
@@ -465,6 +608,31 @@ static void log_serial(const char *msg)
         (void)write(sfd, msg, strlen(msg));
         (void)close(sfd);
     }
+}
+
+static int alloc_canvas(void)
+{
+    size_t total = (size_t)packed_stride * (size_t)fb_h;
+
+    canvas_slab0 = (uint8_t *)malloc(total);
+    if (canvas_slab0 != NULL) {
+        canvas_slab1 = NULL;
+        slab_split_y = fb_h;
+        return 0;
+    }
+
+    /* 2-slab fallback for ultra-high resolutions (e.g. 4K across brk + mmap2) */
+    slab_split_y = (fb_h * 3) / 4;
+    canvas_slab0 = (uint8_t *)malloc((size_t)packed_stride * (size_t)slab_split_y);
+    canvas_slab1 = (uint8_t *)malloc((size_t)packed_stride * (size_t)(fb_h - slab_split_y));
+    if (canvas_slab0 == NULL || canvas_slab1 == NULL) {
+        free(canvas_slab0);
+        free(canvas_slab1);
+        canvas_slab0 = NULL;
+        canvas_slab1 = NULL;
+        return -1;
+    }
+    return 0;
 }
 
 int main(int argc, char **argv)
@@ -480,18 +648,22 @@ int main(int argc, char **argv)
     int running = 1;
     int saved_ok = 0;
     uint32_t saved_bytes = 0U;
-    int dirty = 1;
+    int need_present = 1;
 
     struct ok_mouse_state ms;
     int prev_x;
     int prev_y;
+    int last_cx;
+    int last_cy;
     uint8_t prev_btn = 0U;
 
     int drawing_free = 0;
     int drawing_line = 0;
     int line_x0 = 0, line_y0 = 0;
+    int prev_line_y0 = 0, prev_line_y1 = -1;
 
     char status_msg[48];
+    char log_buf[64];
 
     if (argc >= 2 && argv[1][0] != '\0') {
         out_path = argv[1];
@@ -504,27 +676,28 @@ int main(int argc, char **argv)
     }
 
     memset(&vinfo, 0, sizeof(vinfo));
-    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo) == 0 &&
-        vinfo.xres >= 320U && vinfo.yres >= 200U) {
-        fb_w = (int)vinfo.xres;
-        fb_h = (int)vinfo.yres;
-    } else {
-        fb_w = 640;
-        fb_h = 480;
-    }
-    fb_size = (size_t)fb_w * (size_t)fb_h;
-    canvas_y0 = TOOLBAR_H;
-    canvas_y1 = fb_h - STATUS_H - 1;
-
-    canvas_fb = (uint8_t *)malloc(fb_size);
-    display_fb = (uint8_t *)malloc(fb_size);
-    if (canvas_fb == NULL || display_fb == NULL) {
-        printf("paint: out of memory for %dx%d framebuffer\n", fb_w, fb_h);
-        free(canvas_fb);
-        free(display_fb);
+    if (ioctl(fb_fd, FBIOGET_VSCREENINFO, &vinfo) != 0 ||
+        vinfo.xres < 320U || vinfo.yres < 200U) {
+        printf("paint: framebuffer not available or invalid geometry\n");
         (void)close(fb_fd);
         return 1;
     }
+    fb_w = (int)vinfo.xres;
+    fb_h = (int)vinfo.yres;
+    packed_stride = (fb_w + 1) / 2;
+    canvas_y0 = TOOLBAR_H;
+    canvas_y1 = fb_h - STATUS_H - 1;
+
+    if (alloc_canvas() < 0) {
+        printf("paint: out of memory for %dx%d framebuffer (%u bytes packed)\n",
+               fb_w, fb_h, (unsigned int)((size_t)packed_stride * (size_t)fb_h));
+        (void)close(fb_fd);
+        return 1;
+    }
+
+    sprintf(log_buf, "[PAINT] Active framebuffer %dx%d (%u bytes packed)\n",
+            fb_w, fb_h, (unsigned int)((size_t)packed_stride * (size_t)fb_h));
+    log_serial(log_buf);
 
     mouse_fd = open("/dev/mouse", O_RDONLY);
     kbd_fd = open("/dev/kbd", O_RDONLY);
@@ -534,8 +707,14 @@ int main(int argc, char **argv)
     ms.y = fb_h / 2;
     prev_x = ms.x;
     prev_y = ms.y;
-    clear_canvas();
+    last_cx = ms.x;
+    last_cy = ms.y;
+
     sprintf(status_msg, "L:DRAW R:LINE S:SAVE Q:QUIT");
+    clear_canvas();
+    draw_toolbar(active_col, line_mode, brush_sz);
+    draw_status_bar(active_col, line_mode, ms.x, ms.y, status_msg);
+    mark_rows_dirty(0, fb_h - 1);
 
     while (running) {
         struct ok_key_event kev;
@@ -563,22 +742,24 @@ int main(int argc, char **argv)
             /* Left button newly pressed */
             if (left_now && !left_was) {
                 if (cur_y < TOOLBAR_H) {
-                    /* Toolbar click */
                     if (cur_x >= 4 && cur_x < 4 + 16 * 20) {
                         active_col = (uint8_t)((cur_x - 4) / 20);
                         sprintf(status_msg, "COLOR %u SELECTED", (unsigned int)active_col);
+                        draw_toolbar(active_col, line_mode, brush_sz);
                     } else if (cur_x >= 332 && cur_x < 384) {
                         line_mode = !line_mode;
                         sprintf(status_msg, line_mode ? "MODE: STRAIGHT LINE" : "MODE: FREEHAND");
+                        draw_toolbar(active_col, line_mode, brush_sz);
                     } else if (cur_x >= 390 && cur_x < 430) {
                         brush_sz = (brush_sz == 1) ? 3 : 1;
                         sprintf(status_msg, "BRUSH: %dPX", brush_sz);
+                        draw_toolbar(active_col, line_mode, brush_sz);
                     } else if (cur_x >= 436 && cur_x < 480) {
                         clear_canvas();
                         sprintf(status_msg, "CANVAS CLEARED");
                     } else if (cur_x >= 486 && cur_x < 538) {
-                        draw_ui(canvas_fb, active_col, line_mode, brush_sz, cur_x, cur_y, "SAVED");
-                        if (save_bmp(out_path, canvas_fb, &saved_bytes) == 0) {
+                        draw_status_bar(active_col, line_mode, cur_x, cur_y, "SAVED");
+                        if (save_bmp(out_path, &saved_bytes) == 0) {
                             saved_ok = 1;
                             sprintf(status_msg, "SAVED %s", out_path);
                             log_serial("[PAINT] Saved BMP successfully\n");
@@ -595,19 +776,19 @@ int main(int argc, char **argv)
                         line_y0 = cur_y;
                     } else {
                         drawing_free = 1;
-                        draw_line_canvas(canvas_fb, cur_x, cur_y, cur_x, cur_y, active_col, brush_sz);
+                        draw_line_canvas(cur_x, cur_y, cur_x, cur_y, active_col, brush_sz, 0);
                     }
                 }
             } else if (left_now && left_was) {
                 if (drawing_free) {
-                    draw_line_canvas(canvas_fb, prev_x, prev_y, cur_x, cur_y, active_col, brush_sz);
+                    draw_line_canvas(prev_x, prev_y, cur_x, cur_y, active_col, brush_sz, 0);
                 }
             } else if (!left_now && left_was) {
                 if (drawing_free) {
                     drawing_free = 0;
                 }
                 if (drawing_line && !right_now) {
-                    draw_line_canvas(canvas_fb, line_x0, line_y0, cur_x, cur_y, active_col, brush_sz);
+                    draw_line_canvas(line_x0, line_y0, cur_x, cur_y, active_col, brush_sz, 0);
                     drawing_line = 0;
                 }
             }
@@ -618,14 +799,14 @@ int main(int argc, char **argv)
                 line_x0 = cur_x;
                 line_y0 = cur_y;
             } else if (!right_now && right_was && drawing_line) {
-                draw_line_canvas(canvas_fb, line_x0, line_y0, cur_x, cur_y, active_col, brush_sz);
+                draw_line_canvas(line_x0, line_y0, cur_x, cur_y, active_col, brush_sz, 0);
                 drawing_line = 0;
             }
 
             prev_x = cur_x;
             prev_y = cur_y;
             prev_btn = cur_btn;
-            dirty = 1;
+            need_present = 1;
         }
 
         /* Poll keyboard shortcuts */
@@ -648,38 +829,75 @@ int main(int argc, char **argv)
             } else if (key == 'c' || key == 'C') {
                 clear_canvas();
                 sprintf(status_msg, "CANVAS CLEARED");
-                dirty = 1;
+                need_present = 1;
             } else if (key == 'l' || key == 'L') {
                 line_mode = !line_mode;
                 sprintf(status_msg, line_mode ? "MODE: STRAIGHT LINE" : "MODE: FREEHAND");
-                dirty = 1;
+                draw_toolbar(active_col, line_mode, brush_sz);
+                need_present = 1;
             } else if (key == '1') {
                 brush_sz = 1;
                 sprintf(status_msg, "BRUSH: 1PX");
-                dirty = 1;
+                draw_toolbar(active_col, line_mode, brush_sz);
+                need_present = 1;
             } else if (key == '3') {
                 brush_sz = 3;
                 sprintf(status_msg, "BRUSH: 3PX");
-                dirty = 1;
+                draw_toolbar(active_col, line_mode, brush_sz);
+                need_present = 1;
             } else if (key == 's' || key == 'S') {
-                draw_ui(canvas_fb, active_col, line_mode, brush_sz, cur_x, cur_y, "SAVED");
-                if (save_bmp(out_path, canvas_fb, &saved_bytes) == 0) {
+                draw_status_bar(active_col, line_mode, cur_x, cur_y, "SAVED");
+                if (save_bmp(out_path, &saved_bytes) == 0) {
                     saved_ok = 1;
                     sprintf(status_msg, "SAVED %s", out_path);
                     log_serial("[PAINT] Saved BMP successfully\n");
                 } else {
                     sprintf(status_msg, "SAVE FAILED!");
                 }
-                dirty = 1;
+                need_present = 1;
             }
         }
 
-        if (dirty && running) {
-            present_fb(fb_fd, active_col, line_mode, brush_sz,
-                       cur_x, cur_y, cur_btn,
-                       drawing_line, line_x0, line_y0, cur_x, cur_y,
-                       status_msg);
-            dirty = 0;
+        if (need_present && running) {
+            mark_rows_dirty(last_cy, last_cy + CURSOR_H - 1);
+            mark_rows_dirty(cur_y, cur_y + CURSOR_H - 1);
+            if (prev_line_y0 <= prev_line_y1) {
+                mark_rows_dirty(prev_line_y0, prev_line_y1);
+                prev_line_y0 = 0;
+                prev_line_y1 = -1;
+            }
+
+            draw_status_bar(active_col, line_mode, cur_x, cur_y, status_msg);
+
+            if (drawing_line) {
+                draw_line_canvas(line_x0, line_y0, cur_x, cur_y, active_col, brush_sz, 1);
+                prev_line_y0 = ((line_y0 < cur_y) ? line_y0 : cur_y) - 2;
+                prev_line_y1 = ((line_y0 > cur_y) ? line_y0 : cur_y) + 2;
+            }
+            save_cursor_under(cur_x, cur_y);
+            draw_cursor_overlay(cur_x, cur_y, cur_btn);
+
+            if (dirty_y0 <= dirty_y1) {
+                if (dirty_y1 >= fb_h - STATUS_H - 1) {
+                    blit_rows(fb_fd, dirty_y0, fb_h - 1);
+                } else {
+                    blit_rows(fb_fd, dirty_y0, dirty_y1);
+                    blit_rows(fb_fd, fb_h - STATUS_H, fb_h - 1);
+                }
+                dirty_y0 = 0;
+                dirty_y1 = -1;
+            } else {
+                blit_rows(fb_fd, fb_h - STATUS_H, fb_h - 1);
+            }
+
+            restore_cursor_under(cur_x, cur_y);
+            if (preview_count > 0) {
+                restore_preview_line();
+            }
+
+            last_cx = cur_x;
+            last_cy = cur_y;
+            need_present = 0;
         } else {
             (void)usleep(10000UL);
         }
@@ -688,8 +906,8 @@ int main(int argc, char **argv)
     (void)close(fb_fd);
     if (mouse_fd >= 0) (void)close(mouse_fd);
     if (kbd_fd >= 0) (void)close(kbd_fd);
-    free(canvas_fb);
-    free(display_fb);
+    free(canvas_slab0);
+    free(canvas_slab1);
 
     /* Restore clean shell console */
     (void)write(1, "\x1b[2J\x1b[H\x1b[?25h", 13U);

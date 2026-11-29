@@ -29,6 +29,7 @@
 #define LINUX_ENOMEM  12
 #define LINUX_EACCES  13
 #define LINUX_EFAULT  14
+#define LINUX_ENODEV  19
 #define LINUX_EINVAL  22
 #define LINUX_ENOTTY  25
 #define LINUX_ERANGE  34
@@ -1012,6 +1013,11 @@ void syscall_init(void)
             linux_phys_base, linux_phys_base + 0x01000000U - 1U);
 }
 
+uint32_t syscall_get_linux_phys_base(void)
+{
+    return linux_phys_base;
+}
+
 static struct elf_dyn_mod dyn_mods[MAX_DYN_MODS];
 
 static int load_elf32_into_proc(struct linux_proc *proc, const char *path,
@@ -1078,9 +1084,6 @@ static int load_elf32_into_proc(struct linux_proc *proc, const char *path,
     }
 
     if (ehdr.e_type == ET_DYN) {
-        if (cur_proc_idx < 0) {
-            linux_phys_base = acpi_find_usable_ram(0x01000000U, 0x01000000U, 0x00100000U);
-        }
         load_bias = LINUX_PIE_LOAD_BASE;
     } else if (cur_proc_idx < 0) {
         if (ehdr.e_entry >= 0x08000000U && ehdr.e_entry < 0x08400000U &&
@@ -2082,12 +2085,16 @@ void syscall_dispatch(struct isr_regs *regs)
                 ret = -LINUX_EFAULT;
                 break;
             }
+            if (vga_get_width() == 0U || vga_get_height() == 0U) {
+                ret = -LINUX_ENODEV;
+                break;
+            }
             memset(vi, 0, 160);
             vi[0] = vga_get_width();   /* xres */
             vi[1] = vga_get_height();  /* yres */
             vi[2] = vga_get_width();   /* xres_virtual */
             vi[3] = vga_get_height();  /* yres_virtual */
-            vi[6] = 8U;                /* bits_per_pixel (1 byte VGA index per pixel) */
+            vi[6] = 8U;                /* bits_per_pixel (1 byte palette index per pixel) */
             ret = 0;
         } else if (req == 0x4602U /* FBIOGET_FSCREENINFO */ && arg3 != 0) {
             uint8_t *fi = (uint8_t *)(uintptr_t)arg3;
@@ -2096,8 +2103,12 @@ void syscall_dispatch(struct isr_regs *regs)
                 ret = -LINUX_EFAULT;
                 break;
             }
-            memset(fi, 0, 68);
             vga_get_fb_info(&fbi);
+            if (fbi.width == 0U || fbi.height == 0U) {
+                ret = -LINUX_ENODEV;
+                break;
+            }
+            memset(fi, 0, 68);
             memcpy(fi, "Oksinix FB", 11);
             *(uint32_t *)(void *)(fi + 16) = fbi.phys_addr;          /* smem_start */
             *(uint32_t *)(void *)(fi + 20) = vga_get_fb_size();      /* smem_len */

@@ -11,8 +11,8 @@
 #include "serial.h"
 
 static struct mouse_state current_mouse;
-static int32_t            screen_w = 640;
-static int32_t            screen_h = 480;
+static int32_t            screen_w = 0;
+static int32_t            screen_h = 0;
 static uint8_t            pkt_buf[3];
 static uint8_t            pkt_cycle = 0;
 
@@ -82,13 +82,13 @@ void mouse_inject_byte(uint8_t data)
         if (current_mouse.x < 0) {
             current_mouse.x = 0;
         }
-        if (current_mouse.x >= screen_w) {
+        if (screen_w > 0 && current_mouse.x >= screen_w) {
             current_mouse.x = screen_w - 1;
         }
         if (current_mouse.y < 0) {
             current_mouse.y = 0;
         }
-        if (current_mouse.y >= screen_h) {
+        if (screen_h > 0 && current_mouse.y >= screen_h) {
             current_mouse.y = screen_h - 1;
         }
 
@@ -119,13 +119,13 @@ void mouse_inject_usb_report(int32_t dx, int32_t dy, uint8_t buttons)
     if (current_mouse.x < 0) {
         current_mouse.x = 0;
     }
-    if (current_mouse.x >= screen_w) {
+    if (screen_w > 0 && current_mouse.x >= screen_w) {
         current_mouse.x = screen_w - 1;
     }
     if (current_mouse.y < 0) {
         current_mouse.y = 0;
     }
-    if (current_mouse.y >= screen_h) {
+    if (screen_h > 0 && current_mouse.y >= screen_h) {
         current_mouse.y = screen_h - 1;
     }
 

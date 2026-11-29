@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: CC0-1.0 */
 /*
  * Public Domain (CC0 1.0 Universal)
- * Oksinix x86 32-bit kernel - Graphical VGA 640x480 Console & Desktop UI
+ * Oksinix x86 32-bit kernel - Graphical Framebuffer Console & Desktop UI
  */
 
 #ifndef OKSINIX_CONSOLE_H
