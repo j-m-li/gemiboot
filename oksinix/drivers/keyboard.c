@@ -299,20 +299,22 @@ void kbd_inject_usb_key(uint8_t hid_usage, char ascii, bool_t released,
 
 static void kbd_irq_handler(struct isr_regs *regs)
 {
-    uint8_t status;
-    uint8_t data;
+    int budget = 16;
     (void)regs;
 
-    status = inb(PS2_STATUS_PORT);
-    if ((status & 0x01U) == 0) {
-        return;
-    }
-    data = inb(PS2_DATA_PORT);
-    if ((status & 0x20U) != 0) {
-        /* Auxiliary (mouse) byte arrived while polling */
-        mouse_inject_byte(data);
-    } else {
-        kbd_inject_scancode(data);
+    while (budget-- > 0) {
+        uint8_t status = inb(PS2_STATUS_PORT);
+        uint8_t data;
+        if (status == 0xFFU || (status & 0x01U) == 0U) {
+            break;
+        }
+        data = inb(PS2_DATA_PORT);
+        if ((status & 0x20U) != 0U) {
+            /* Auxiliary (mouse/trackpad) byte arrived */
+            mouse_inject_aux_byte(status, data);
+        } else {
+            kbd_inject_scancode(data);
+        }
     }
 }
 

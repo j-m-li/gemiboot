@@ -9,6 +9,7 @@
 #include "vfs.h"
 #include "fat32.h"
 #include "xhci.h"
+#include "ps2.h"
 #include "console.h"
 #include "serial.h"
 #include "string.h"
@@ -111,6 +112,31 @@ int bin_init_main(int argc, char **argv)
         fd_puts(fd_out, "[/bin/init] Verified /dev/null, /dev/zero, /dev/console, /dev/kbd, /dev/mouse, /dev/fb0\n");
     } else {
         fd_puts(fd_out, "[/bin/init] ERROR: /dev device verification failed!\n");
+    }
+
+    if (mouse_is_ps2_detected()) {
+        uint8_t mask = mouse_get_ps2_port_mask();
+        int p;
+        int printed = 0;
+        fd_puts(fd_out, "[/bin/init] PS/2 mouse/trackpad active (");
+        if (mouse_is_mux_active()) {
+            fd_puts(fd_out, "MUX ");
+            for (p = 0; p < 4; p++) {
+                if ((mask & (uint8_t)(1U << p)) != 0U) {
+                    char tag[6];
+                    if (printed > 0) {
+                        fd_puts(fd_out, ",");
+                    }
+                    tag[0] = 'A'; tag[1] = 'U'; tag[2] = 'X';
+                    tag[3] = (char)('0' + p); tag[4] = '\0';
+                    fd_puts(fd_out, tag);
+                    printed++;
+                }
+            }
+        } else {
+            fd_puts(fd_out, "legacy AUX");
+        }
+        fd_puts(fd_out, ")\n");
     }
 
     if (xhci_is_initialized()) {

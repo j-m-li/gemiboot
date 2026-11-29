@@ -61,7 +61,13 @@ void        kbd_inject_usb_key(uint8_t hid_usage, char ascii, bool_t released,
 /* PS/2 & USB Mouse */
 void    mouse_init(int32_t max_width, int32_t max_height);
 void    mouse_get_state(struct mouse_state *out);
+void    mouse_poll(void);
 void    mouse_inject_byte(uint8_t data);
+void    mouse_inject_aux_byte(uint8_t status, uint8_t data);
 void    mouse_inject_usb_report(int32_t dx, int32_t dy, uint8_t buttons);
+bool_t  mouse_is_ps2_detected(void);
+uint8_t mouse_get_ps2_port_mask(void);
+bool_t  mouse_is_mux_active(void);
+uint8_t mouse_get_mux_version(void);
 
 #endif /* OKSINIX_PS2_H */

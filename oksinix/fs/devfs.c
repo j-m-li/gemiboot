@@ -123,6 +123,7 @@ static int32_t dev_mouse_read(struct vfs_node *node, uint32_t offset, uint32_t s
     (void)node;
     (void)offset;
     xhci_poll();
+    mouse_poll();
     mouse_get_state(&ms);
     if (size >= sizeof(struct mouse_state)) {
         memcpy(buf, &ms, sizeof(struct mouse_state));
