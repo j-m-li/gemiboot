@@ -20,6 +20,7 @@
 
 static struct xhci_hub_info  hub_info;
 static struct xhci_usb_dev  *hub_devs[XHCI_MAX_SLOTS];
+static uint32_t              hub_backoff_tick[XHCI_MAX_SLOTS];
 static int                   num_hub_devs = 0;
 
 void usbhub_reset(void)
@@ -29,6 +30,7 @@ void usbhub_reset(void)
     num_hub_devs = 0;
     for (i = 0; i < XHCI_MAX_SLOTS; i++) {
         hub_devs[i] = NULL;
+        hub_backoff_tick[i] = 0U;
     }
     memset(&hub_info, 0, sizeof(hub_info));
 }
@@ -263,6 +265,7 @@ void usbhub_remove_device(struct xhci_usb_dev *hub_dev)
     for (d = 0; d < num_hub_devs; d++) {
         if (hub_devs[d] == hub_dev) {
             hub_devs[d] = NULL;
+            hub_backoff_tick[d] = 0U;
         }
     }
     if (hub_info.present && hub_info.slot_id == hub_dev->slot_id) {
@@ -273,12 +276,16 @@ void usbhub_remove_device(struct xhci_usb_dev *hub_dev)
 void usbhub_poll_ports(void)
 {
     int d;
+    uint32_t now = pit_get_ticks();
 
     for (d = 0; d < num_hub_devs; d++) {
         struct xhci_usb_dev *hdev = hub_devs[d];
         uint8_t hp;
 
         if (hdev == NULL || hdev->slot_id == 0 || hdev->hub_ports == 0) {
+            continue;
+        }
+        if (hub_backoff_tick[d] != 0U && (int32_t)(now - hub_backoff_tick[d]) < 0) {
             continue;
         }
         for (hp = 1; hp <= hdev->hub_ports; hp++) {
@@ -288,8 +295,10 @@ void usbhub_poll_ports(void)
 
             memset(port_sts, 0, sizeof(port_sts));
             if (xhci_control_transfer(hdev, 0xA3U, 0x00U, 0, hp, 4U, port_sts) < 0) {
-                continue;
+                hub_backoff_tick[d] = pit_get_ticks() + 1000U;
+                break;
             }
+            hub_backoff_tick[d] = 0U;
             wPortStatus = (uint16_t)((uint16_t)port_sts[0] | ((uint16_t)port_sts[1] << 8));
             if ((wPortStatus & 0x0001U) == 0) {
                 if ((hdev->hub_port_conn_mask & bit) != 0) {

@@ -107,6 +107,7 @@ void   xhci_clear_bulk_stall(struct xhci_usb_dev *dev, bool_t is_in);
 void   xhci_interrupt_in_submit(struct xhci_usb_dev *dev, void *buf, uint32_t len);
 void   xhci_bulk_in_submit(struct xhci_usb_dev *dev, void *buf, uint32_t len);
 bool_t xhci_has_free_slot(void);
+bool_t xhci_in_boot_init(void);
 int    xhci_enumerate_device(uint8_t root_port, uint32_t route_string,
                              uint32_t tier, uint8_t speed,
                              uint8_t parent_hub_slot, uint8_t parent_port);
@@ -177,6 +178,7 @@ bool_t usbhid_handle_transfer_event(uint8_t slot_id);
 void   usbmsc_reset(void);
 void   usbmsc_init_device(struct xhci_usb_dev *dev);
 void   usbmsc_remove_device(struct xhci_usb_dev *dev);
+void   usbmsc_poll_init(void);
 
 /* USB Hub class driver (drivers/usbhub.c) */
 void     usbhub_reset(void);

@@ -31,6 +31,7 @@
 #define TRB_TYPE_CONFIGURE_EP      12U
 #define TRB_TYPE_EVALUATE_CTX      13U
 #define TRB_TYPE_RESET_EP          14U
+#define TRB_TYPE_STOP_EP           15U
 #define TRB_TYPE_SET_TR_DEQ        16U
 #define TRB_TYPE_TRANSFER_EVENT    32U
 #define TRB_TYPE_CMD_COMPLETION    33U
@@ -84,9 +85,13 @@ static struct xhci_controller_info ctrl_info;
 static uint32_t                 root_port_conn_mask = 0;
 static uint32_t                 last_hotplug_tick   = 0;
 static bool_t                   hotplug_pending     = FALSE;
+static bool_t                   xhci_boot_init_active = FALSE;
 
 /* Forward declarations */
 static void xhci_enumerate_root_port(uint32_t port_num);
+static void xhci_setup_ep_ctx(uint8_t *ep_ctx, uint32_t ep_type, uint16_t mps,
+                              uint8_t max_burst, uint8_t interval, uint32_t avg_trb_len,
+                              const struct xhci_ring *ring);
 
 static uint32_t mmio_read32(volatile const uint8_t *base, uint32_t offset)
 {
@@ -253,6 +258,11 @@ bool_t xhci_has_free_slot(void)
     return (num_usb_devs < XHCI_MAX_SLOTS) ? TRUE : FALSE;
 }
 
+bool_t xhci_in_boot_init(void)
+{
+    return xhci_boot_init_active;
+}
+
 static int xhci_pop_event(struct xhci_trb *out)
 {
     volatile struct xhci_trb *ev = &evt_ring[evt_deq_idx];
@@ -261,6 +271,7 @@ static int xhci_pop_event(struct xhci_trb *out)
     if ((ctrl & TRB_CYCLE) != evt_ccs) {
         return 0;
     }
+    cpu_memory_barrier();
 
     out->param_lo = ev->param_lo;
     out->param_hi = ev->param_hi;
@@ -296,13 +307,36 @@ static void xhci_dispatch_async_event(const struct xhci_trb *ev)
     }
 }
 
-static int xhci_wait_event(uint32_t expected_type, uint8_t expected_slot,
-                           uint8_t expected_dci, struct xhci_trb *out)
+static void xhci_drain_ep_events(uint8_t slot_id, uint8_t dci)
 {
-    int timeout = 25000;
+    struct xhci_trb ev;
+    int budget = XHCI_RING_TRBS;
+
+    while (budget > 0 && xhci_pop_event(&ev)) {
+        uint32_t trb_type = (ev.control >> 10) & 0x3FU;
+        uint8_t  ev_slot  = (uint8_t)((ev.control >> 24) & 0xFFU);
+        uint8_t  ev_dci   = (uint8_t)((ev.control >> 16) & 0x1FU);
+
+        if (!(trb_type == TRB_TYPE_TRANSFER_EVENT && ev_slot == slot_id && ev_dci == dci)) {
+            xhci_dispatch_async_event(&ev);
+        }
+        budget--;
+    }
+}
+
+static int xhci_wait_event_ex(uint32_t expected_type, uint8_t expected_slot,
+                              uint8_t expected_dci, uint32_t match_trb1,
+                              uint32_t match_trb2, uint32_t match_trb3,
+                              uint32_t timeout_ms, struct xhci_trb *out)
+{
+    uint32_t polls = timeout_ms * 800U; /* 50 x 20us delays per ms */
     struct xhci_trb ev;
 
-    while (timeout > 0) {
+    if (polls < 800U) {
+        polls = 800U;
+    }
+
+    while (polls > 0U) {
         if (xhci_pop_event(&ev)) {
             uint32_t trb_type = (ev.control >> 10) & 0x3FU;
             uint8_t  slot_id  = (uint8_t)((ev.control >> 24) & 0xFFU);
@@ -311,19 +345,31 @@ static int xhci_wait_event(uint32_t expected_type, uint8_t expected_slot,
             if (trb_type == expected_type &&
                 (expected_slot == 0 || slot_id == expected_slot) &&
                 (expected_dci == 0 || ep_dci == expected_dci)) {
-                if (out != NULL) {
-                    *out = ev;
+                bool_t trb_ok = TRUE;
+                if (match_trb1 != 0U && ev.param_lo != 0U) {
+                    if (ev.param_lo != match_trb1 &&
+                        (match_trb2 == 0U || ev.param_lo != match_trb2) &&
+                        (match_trb3 == 0U || ev.param_lo != match_trb3)) {
+                        trb_ok = FALSE;
+                    }
                 }
-                return 0;
+                if (trb_ok) {
+                    if (out != NULL) {
+                        *out = ev;
+                    }
+                    return 0;
+                }
+                /* Stale completion event from an earlier stopped/timed-out TRB: ignore */
+                continue;
             }
             xhci_dispatch_async_event(&ev);
         } else {
             cpu_pause();
-            if ((timeout & 0x0FU) == 0) {
+            if ((polls & 0x0FU) == 0U) {
                 pit_udelay(20U);
             }
+            polls--;
         }
-        timeout--;
     }
     return -1;
 }
@@ -377,6 +423,9 @@ void xhci_poll(void)
                     pit_mdelay(30U);
                     xhci_enumerate_root_port(port);
                     ctrl_info.num_devices = (uint32_t)num_usb_devs;
+                } else if ((portsc & (0x7FU << 17)) != 0) {
+                    /* Clear stale PORTSC status change bits on tracked ports */
+                    mmio_write32(op_base, port_off, (portsc & ~PORTSC_RW1C_MASK) | (0x7FU << 17));
                 }
             }
         }
@@ -384,16 +433,57 @@ void xhci_poll(void)
         /* Also scan downstream ports of any enumerated external USB hubs for newly ready devices */
         usbhub_poll_ports();
         ctrl_info.num_devices = (uint32_t)num_usb_devs;
+
+        /* Reset hotplug_pending/timestamp so port resets performed above don't re-trigger immediately */
+        hotplug_pending   = FALSE;
+        last_hotplug_tick = pit_get_ticks();
     }
+
+    /* Advance any pending non-blocking hotplug USB MSC readiness checks (1 step per tick) */
+    usbmsc_poll_init();
     sched_preempt_enable();
+}
+
+static uint32_t ring_next_trb_phys(const struct xhci_ring *r)
+{
+    uint32_t idx = (r->enq_idx == XHCI_RING_TRBS - 1U) ? 0U : r->enq_idx;
+    return (uint32_t)(uintptr_t)&r->trbs[idx];
+}
+
+static void xhci_advance_ring_past_link(struct xhci_ring *r)
+{
+    if (r->enq_idx >= XHCI_RING_TRBS - 1U) {
+        volatile struct xhci_trb *link = &r->trbs[XHCI_RING_TRBS - 1U];
+        link->param_lo = (uint32_t)(uintptr_t)&r->trbs[0];
+        link->param_hi = 0;
+        link->status   = 0;
+        cpu_memory_barrier();
+        link->control  = (TRB_TYPE_LINK << 10) | TRB_LINK_TOGGLE_CYCLE | (r->ccs & TRB_CYCLE);
+        cpu_memory_barrier();
+        r->ccs    ^= 1U;
+        r->enq_idx = 0U;
+    }
+}
+
+static uint32_t xhci_read_ep_state(const struct xhci_usb_dev *dev, uint8_t dci)
+{
+    volatile const uint32_t *ep_dw;
+    if (dev == NULL || dev->out_ctx == NULL) {
+        return 0U;
+    }
+    cpu_memory_barrier();
+    ep_dw = (volatile const uint32_t *)(const void *)(dev->out_ctx + ((uint32_t)dci * ctx_size));
+    return ep_dw[0] & 0x07U;
 }
 
 static int xhci_send_command(uint32_t param_lo, uint32_t param_hi, uint32_t control,
                              struct xhci_trb *out_ev)
 {
+    uint32_t cmd_phys = ring_next_trb_phys(&cmd_ring);
+
     ring_enqueue(&cmd_ring, param_lo, param_hi, 0, control);
     db_base[0] = 0;
-    if (xhci_wait_event(TRB_TYPE_CMD_COMPLETION, 0, 0, out_ev) < 0) {
+    if (xhci_wait_event_ex(TRB_TYPE_CMD_COMPLETION, 0, 0, cmd_phys, 0U, 0U, 150U, out_ev) < 0) {
         return -1;
     }
     if (((out_ev->status >> 24) & 0xFFU) != 1U) {
@@ -402,27 +492,39 @@ static int xhci_send_command(uint32_t param_lo, uint32_t param_hi, uint32_t cont
     return 0;
 }
 
-static void xhci_recover_ep0(struct xhci_usb_dev *dev)
+static void xhci_recover_ep0(struct xhci_usb_dev *dev, bool_t is_timeout)
 {
     uint32_t deq_phys;
+    uint32_t ep_state;
     struct xhci_trb ev;
 
-    if (dev->ep0_ring.enq_idx == XHCI_RING_TRBS - 1U) {
-        dev->ep0_ring.enq_idx = 0U;
+    ep_state = xhci_read_ep_state(dev, 1U);
+    if (ep_state == 2U) {
+        (void)xhci_send_command(0, 0,
+                                (TRB_TYPE_RESET_EP << 10) |
+                                (1U << 16) |
+                                ((uint32_t)dev->slot_id << 24),
+                                &ev);
+    } else if (ep_state == 1U && is_timeout) {
+        (void)xhci_send_command(0, 0,
+                                (TRB_TYPE_STOP_EP << 10) |
+                                (1U << 16) |
+                                ((uint32_t)dev->slot_id << 24),
+                                &ev);
     }
-    deq_phys = ((uint32_t)(uintptr_t)&dev->ep0_ring.trbs[dev->ep0_ring.enq_idx]) |
-               (dev->ep0_ring.ccs & 1U);
 
-    (void)xhci_send_command(0, 0,
-                            (TRB_TYPE_RESET_EP << 10) |
-                            (1U << 16) |
-                            ((uint32_t)dev->slot_id << 24),
-                            &ev);
-    (void)xhci_send_command(deq_phys, 0,
-                            (TRB_TYPE_SET_TR_DEQ << 10) |
-                            (1U << 16) |
-                            ((uint32_t)dev->slot_id << 24),
-                            &ev);
+    xhci_drain_ep_events(dev->slot_id, 1U);
+    ep_state = xhci_read_ep_state(dev, 1U);
+    if (ep_state == 3U || ep_state == 4U || ep_state == 0U) {
+        xhci_advance_ring_past_link(&dev->ep0_ring);
+        deq_phys = ((uint32_t)(uintptr_t)&dev->ep0_ring.trbs[dev->ep0_ring.enq_idx]) |
+                   (dev->ep0_ring.ccs & 1U);
+        (void)xhci_send_command(deq_phys, 0,
+                                (TRB_TYPE_SET_TR_DEQ << 10) |
+                                (1U << 16) |
+                                ((uint32_t)dev->slot_id << 24),
+                                &ev);
+    }
 }
 
 static int xhci_control_transfer_locked(struct xhci_usb_dev *dev,
@@ -434,6 +536,8 @@ static int xhci_control_transfer_locked(struct xhci_usb_dev *dev,
     uint32_t setup_hi;
     uint32_t trt = 0;
     uint32_t status_dir;
+    uint32_t setup_trb_phys;
+    uint32_t data_trb_phys = 0U;
     uint32_t status_trb_phys;
     struct xhci_trb ev;
     uint8_t cc;
@@ -460,6 +564,7 @@ static int xhci_control_transfer_locked(struct xhci_usb_dev *dev,
         trt = ((bmRequestType & 0x80U) != 0) ? (3U << 16) : (2U << 16);
     }
 
+    setup_trb_phys = ring_next_trb_phys(&dev->ep0_ring);
     ring_enqueue(&dev->ep0_ring, setup_lo, setup_hi, 8U,
                  (TRB_TYPE_SETUP_STAGE << 10) | TRB_IDT | trt);
 
@@ -470,6 +575,7 @@ static int xhci_control_transfer_locked(struct xhci_usb_dev *dev,
         } else {
             memset(ctrl_dma_buf, 0, wLength);
         }
+        data_trb_phys = ring_next_trb_phys(&dev->ep0_ring);
         ring_enqueue(&dev->ep0_ring,
                      (uint32_t)(uintptr_t)ctrl_dma_buf, 0,
                      wLength,
@@ -477,16 +583,16 @@ static int xhci_control_transfer_locked(struct xhci_usb_dev *dev,
     }
 
     status_dir = (wLength == 0 || (bmRequestType & 0x80U) == 0) ? TRB_DIR_IN : 0U;
-    {
-        uint32_t st_idx = (dev->ep0_ring.enq_idx == XHCI_RING_TRBS - 1U) ? 0U : dev->ep0_ring.enq_idx;
-        status_trb_phys = (uint32_t)(uintptr_t)&dev->ep0_ring.trbs[st_idx];
-    }
+    status_trb_phys = ring_next_trb_phys(&dev->ep0_ring);
     ring_enqueue(&dev->ep0_ring, 0, 0, 0,
                  (TRB_TYPE_STATUS_STAGE << 10) | TRB_IOC | status_dir);
 
     db_base[dev->slot_id] = 1U;
 
-    if (xhci_wait_event(TRB_TYPE_TRANSFER_EVENT, dev->slot_id, 1U, &ev) < 0) {
+    if (xhci_wait_event_ex(TRB_TYPE_TRANSFER_EVENT, dev->slot_id, 1U,
+                           status_trb_phys, data_trb_phys, setup_trb_phys,
+                           250U, &ev) < 0) {
+        xhci_recover_ep0(dev, TRUE);
         return -1;
     }
 
@@ -494,14 +600,16 @@ static int xhci_control_transfer_locked(struct xhci_usb_dev *dev,
 
     /* If controller generated a Short Packet event on the Data Stage TRB, also consume Status Stage */
     if (cc == 13U && ev.param_lo != status_trb_phys) {
-        if (xhci_wait_event(TRB_TYPE_TRANSFER_EVENT, dev->slot_id, 1U, &ev) < 0) {
+        if (xhci_wait_event_ex(TRB_TYPE_TRANSFER_EVENT, dev->slot_id, 1U,
+                               status_trb_phys, 0U, 0U, 250U, &ev) < 0) {
+            xhci_recover_ep0(dev, TRUE);
             return -1;
         }
         cc = (uint8_t)((ev.status >> 24) & 0xFFU);
     }
 
     if (cc == 6U || cc == 4U || cc == 3U || cc == 2U) {
-        xhci_recover_ep0(dev);
+        xhci_recover_ep0(dev, FALSE);
         return -1;
     }
     if (cc != 1U && cc != 13U) {
@@ -526,6 +634,75 @@ int xhci_control_transfer(struct xhci_usb_dev *dev,
     return rc;
 }
 
+static void xhci_recover_bulk_timeout(struct xhci_usb_dev *dev, bool_t is_in)
+{
+    struct xhci_ring *ring = is_in ? &dev->bulk_in_ring : &dev->bulk_out_ring;
+    uint8_t dci = is_in ? dev->bulk_in_dci : dev->bulk_out_dci;
+    uint32_t ep_state;
+    uint32_t deq_phys;
+    struct xhci_trb ev;
+
+    ep_state = xhci_read_ep_state(dev, dci);
+    if (ep_state == 2U) {
+        (void)xhci_send_command(0, 0,
+                                (TRB_TYPE_RESET_EP << 10) |
+                                ((uint32_t)dci << 16) |
+                                ((uint32_t)dev->slot_id << 24),
+                                &ev);
+    } else if (ep_state == 1U) {
+        (void)xhci_send_command(0, 0,
+                                (TRB_TYPE_STOP_EP << 10) |
+                                ((uint32_t)dci << 16) |
+                                ((uint32_t)dev->slot_id << 24),
+                                &ev);
+    }
+
+    xhci_drain_ep_events(dev->slot_id, dci);
+    ep_state = xhci_read_ep_state(dev, dci);
+    if (ep_state == 3U || ep_state == 4U) {
+        xhci_advance_ring_past_link(ring);
+        deq_phys = ((uint32_t)(uintptr_t)&ring->trbs[ring->enq_idx]) | (ring->ccs & 1U);
+        (void)xhci_send_command(deq_phys, 0,
+                                (TRB_TYPE_SET_TR_DEQ << 10) |
+                                ((uint32_t)dci << 16) |
+                                ((uint32_t)dev->slot_id << 24),
+                                &ev);
+    }
+}
+
+static int xhci_reinit_bulk_ep_toggle(struct xhci_usb_dev *dev, bool_t is_in)
+{
+    struct xhci_ring *ring = is_in ? &dev->bulk_in_ring : &dev->bulk_out_ring;
+    uint8_t dci = is_in ? dev->bulk_in_dci : dev->bulk_out_dci;
+    uint16_t mps = is_in ? dev->bulk_in_mps : dev->bulk_out_mps;
+    uint8_t burst = is_in ? dev->bulk_in_burst : dev->bulk_out_burst;
+    uint32_t ep_type = is_in ? 6U : 2U;
+    uint32_t *in_ctrl_dw;
+    uint32_t *slot_dw;
+    struct xhci_trb ev;
+
+    if (dev == NULL || dev->in_ctx == NULL || dev->out_ctx == NULL || dci == 0U) {
+        return -1;
+    }
+
+    ring_init(ring);
+    memset(dev->in_ctx, 0, 33U * ctx_size);
+    memcpy(dev->in_ctx + ctx_size, dev->out_ctx, ctx_size);
+    slot_dw = (uint32_t *)(void *)(dev->in_ctx + ctx_size);
+    slot_dw[3] = 0U;
+
+    xhci_setup_ep_ctx(dev->in_ctx + ((uint32_t)(dci + 1U) * ctx_size),
+                      ep_type, mps, burst, 0U, 512U, ring);
+
+    in_ctrl_dw = (uint32_t *)(void *)dev->in_ctx;
+    in_ctrl_dw[0] = (1U << dci);              /* Drop old endpoint context */
+    in_ctrl_dw[1] = (1U << 0) | (1U << dci);  /* Re-add endpoint context (resets data toggle to DATA0) */
+
+    return xhci_send_command((uint32_t)(uintptr_t)dev->in_ctx, 0,
+                             (TRB_TYPE_CONFIGURE_EP << 10) | ((uint32_t)dev->slot_id << 24),
+                             &ev);
+}
+
 void xhci_clear_bulk_stall(struct xhci_usb_dev *dev, bool_t is_in)
 {
     struct xhci_ring *ring;
@@ -533,6 +710,7 @@ void xhci_clear_bulk_stall(struct xhci_usb_dev *dev, bool_t is_in)
     uint8_t ep_num;
     uint8_t ep_addr;
     uint32_t deq_phys;
+    uint32_t ep_state;
     struct xhci_trb ev;
 
     if (dev == NULL) {
@@ -556,27 +734,45 @@ void xhci_clear_bulk_stall(struct xhci_usb_dev *dev, bool_t is_in)
     ep_num = (uint8_t)(dci / 2U);
     ep_addr = (uint8_t)(ep_num | (is_in ? 0x80U : 0x00U));
 
-    if (ring->enq_idx == XHCI_RING_TRBS - 1U) {
-        ring->enq_idx = 0U;
+    ep_state = xhci_read_ep_state(dev, dci);
+
+    if (ep_state == 2U) {
+        /* Halted endpoint: RESET_EP + SET_TR_DEQ resets host data toggle to DATA0 */
+        (void)xhci_send_command(0, 0,
+                                (TRB_TYPE_RESET_EP << 10) |
+                                ((uint32_t)dci << 16) |
+                                ((uint32_t)dev->slot_id << 24),
+                                &ev);
+        xhci_drain_ep_events(dev->slot_id, dci);
+        xhci_advance_ring_past_link(ring);
+        deq_phys = ((uint32_t)(uintptr_t)&ring->trbs[ring->enq_idx]) | (ring->ccs & 1U);
+        (void)xhci_send_command(deq_phys, 0,
+                                (TRB_TYPE_SET_TR_DEQ << 10) |
+                                ((uint32_t)dci << 16) |
+                                ((uint32_t)dev->slot_id << 24),
+                                &ev);
+        (void)xhci_control_transfer(dev, 0x02U, 0x01U, 0, ep_addr, 0, NULL);
+    } else {
+        /* Running or Stopped endpoint (e.g. BOT Reset): stop, clear device halt, and re-sync host toggle */
+        if (ep_state == 1U) {
+            (void)xhci_send_command(0, 0,
+                                    (TRB_TYPE_STOP_EP << 10) |
+                                    ((uint32_t)dci << 16) |
+                                    ((uint32_t)dev->slot_id << 24),
+                                    &ev);
+            xhci_drain_ep_events(dev->slot_id, dci);
+        }
+        (void)xhci_control_transfer(dev, 0x02U, 0x01U, 0, ep_addr, 0, NULL);
+        if (xhci_reinit_bulk_ep_toggle(dev, is_in) < 0) {
+            xhci_advance_ring_past_link(ring);
+            deq_phys = ((uint32_t)(uintptr_t)&ring->trbs[ring->enq_idx]) | (ring->ccs & 1U);
+            (void)xhci_send_command(deq_phys, 0,
+                                    (TRB_TYPE_SET_TR_DEQ << 10) |
+                                    ((uint32_t)dci << 16) |
+                                    ((uint32_t)dev->slot_id << 24),
+                                    &ev);
+        }
     }
-    deq_phys = ((uint32_t)(uintptr_t)&ring->trbs[ring->enq_idx]) | (ring->ccs & 1U);
-
-    /* 1. Reset Endpoint in xHCI */
-    (void)xhci_send_command(0, 0,
-                            (TRB_TYPE_RESET_EP << 10) |
-                            ((uint32_t)dci << 16) |
-                            ((uint32_t)dev->slot_id << 24),
-                            &ev);
-
-    /* 2. Set TR Dequeue Pointer past stalled TRB */
-    (void)xhci_send_command(deq_phys, 0,
-                            (TRB_TYPE_SET_TR_DEQ << 10) |
-                            ((uint32_t)dci << 16) |
-                            ((uint32_t)dev->slot_id << 24),
-                            &ev);
-
-    /* 3. Clear ENDPOINT_HALT feature on USB device */
-    (void)xhci_control_transfer(dev, 0x02U, 0x01U, 0, ep_addr, 0, NULL);
 }
 
 static int xhci_bulk_transfer_locked(struct xhci_usb_dev *dev, bool_t is_in,
@@ -584,6 +780,7 @@ static int xhci_bulk_transfer_locked(struct xhci_usb_dev *dev, bool_t is_in,
 {
     struct xhci_ring *ring;
     uint8_t dci;
+    uint32_t trb_phys;
     struct xhci_trb ev;
     uint8_t cc;
 
@@ -603,13 +800,16 @@ static int xhci_bulk_transfer_locked(struct xhci_usb_dev *dev, bool_t is_in,
     ring = is_in ? &dev->bulk_in_ring : &dev->bulk_out_ring;
     dci = is_in ? dev->bulk_in_dci : dev->bulk_out_dci;
 
+    trb_phys = ring_next_trb_phys(ring);
     ring_enqueue(ring,
                  (uint32_t)(uintptr_t)buf, 0,
                  len,
                  (TRB_TYPE_NORMAL << 10) | TRB_IOC);
     db_base[dev->slot_id] = dci;
 
-    if (xhci_wait_event(TRB_TYPE_TRANSFER_EVENT, dev->slot_id, dci, &ev) < 0) {
+    if (xhci_wait_event_ex(TRB_TYPE_TRANSFER_EVENT, dev->slot_id, dci,
+                           trb_phys, 0U, 0U, 400U, &ev) < 0) {
+        xhci_recover_bulk_timeout(dev, is_in);
         return -1;
     }
     cc = (uint8_t)((ev.status >> 24) & 0xFFU);
@@ -619,6 +819,9 @@ static int xhci_bulk_transfer_locked(struct xhci_usb_dev *dev, bool_t is_in,
         return -2;
     }
     if (cc != 1U && cc != 13U) {
+        if (cc == 4U || cc == 3U || cc == 2U) {
+            xhci_recover_bulk_timeout(dev, is_in);
+        }
         return -1;
     }
     return 0;
@@ -1253,6 +1456,7 @@ int usb_core_enumerate_device(uint8_t hci_type, uint8_t hc_idx,
             memcpy(dev->in_ctx + ctx_size, dev->out_ctx, ctx_size);
             slot_dw = (uint32_t *)(void *)(dev->in_ctx + ctx_size);
             slot_dw[0] = (slot_dw[0] & 0x07FFFFFFUL) | ((uint32_t)max_dci << 27);
+            slot_dw[3] = 0U;
             if (dev->dev_type == USB_DEV_HUB) {
                 slot_dw[0] |= (1U << 26); /* Set Hub = 1 in Slot Context */
                 slot_dw[1] = (slot_dw[1] & 0x00FFFFFFUL) | ((uint32_t)dev->hub_ports << 24);
@@ -1702,9 +1906,10 @@ int xhci_init(void)
     int initialized_any = 0;
 
     memset(&ctrl_info, 0, sizeof(ctrl_info));
-    xhci_ready          = FALSE;
-    usb_any_ready       = FALSE;
-    xhci_dma_off        = 0;
+    xhci_ready            = FALSE;
+    usb_any_ready         = FALSE;
+    xhci_boot_init_active = TRUE;
+    xhci_dma_off          = 0;
     num_usb_devs        = 0;
     next_usb_addr       = 1U;
     memset(usb_devs, 0, sizeof(usb_devs));
@@ -1743,7 +1948,8 @@ int xhci_init(void)
         initialized_any = 1;
     }
 
-    last_hotplug_tick = pit_get_ticks();
+    xhci_boot_init_active = FALSE;
+    last_hotplug_tick     = pit_get_ticks();
     ctrl_info.num_devices = (uint32_t)num_usb_devs;
 
     if (!initialized_any) {

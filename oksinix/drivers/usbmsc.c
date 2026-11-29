@@ -14,8 +14,23 @@ static uint8_t                 *msc_csw_buf  = NULL;
 static uint8_t                 *msc_data_buf = NULL;
 static uint32_t                 msc_cbw_tag  = 1;
 
+#define MSC_INIT_NONE      0U
+#define MSC_INIT_INQUIRY   1U
+#define MSC_INIT_TUR       2U
+#define MSC_INIT_READ_CAP  3U
+
+struct usbmsc_init_state {
+    struct xhci_usb_dev *dev;
+    uint8_t              stage;
+    uint8_t              retries;
+    uint8_t              xport_errs;
+    uint32_t             next_tick;
+    struct xhci_msc_info info;
+};
+
 static struct xhci_usb_dev     *msc_devs[XHCI_MAX_MSC_DEVS];
 static struct xhci_msc_info     msc_infos[XHCI_MAX_MSC_DEVS];
+static struct usbmsc_init_state msc_pending[XHCI_MAX_MSC_DEVS];
 static int                      num_msc_devs = 0;
 
 void usbmsc_reset(void)
@@ -31,6 +46,7 @@ void usbmsc_reset(void)
         msc_devs[i] = NULL;
     }
     memset(msc_infos, 0, sizeof(msc_infos));
+    memset(msc_pending, 0, sizeof(msc_pending));
 }
 
 static void usbmsc_bot_reset(struct xhci_usb_dev *dev)
@@ -105,25 +121,198 @@ static int usbmsc_bot_cmd(struct xhci_usb_dev *dev,
         usbmsc_bot_reset(dev);
         return -1;
     }
+    {
+        uint32_t csw_tag = (uint32_t)msc_csw_buf[4] |
+                           ((uint32_t)msc_csw_buf[5] << 8) |
+                           ((uint32_t)msc_csw_buf[6] << 16) |
+                           ((uint32_t)msc_csw_buf[7] << 24);
+        if (csw_tag != tag) {
+            usbmsc_bot_reset(dev);
+            return -1;
+        }
+    }
     if (msc_csw_buf[12] == 2U) {
         usbmsc_bot_reset(dev);
         return -1;
     }
     if (data_rc < 0 || msc_csw_buf[12] != 0) {
-        return -1;
+        /* Valid CSW with Check Condition (status 1) or stalled data: device is responsive */
+        return -2;
     }
     return 0;
 }
 
-void usbmsc_init_device(struct xhci_usb_dev *dev)
+static void usbmsc_request_sense(struct xhci_usb_dev *dev)
 {
     uint8_t cdb[16];
-    uint8_t inq[36];
     uint8_t sense[18];
-    uint8_t cap[8];
+
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x03;
+    cdb[4] = 18;
+    (void)usbmsc_bot_cmd(dev, cdb, 6, TRUE, sense, 18);
+}
+
+/*
+ * Advance one step of USB MSC initialization for slot disk_idx.
+ * Returns:
+ *   1 = stage succeeded and advanced to next stage (caller may continue immediately)
+ *   2 = initialization complete (device registered)
+ *   0 = retry needed later (or aborted after exhausting retries)
+ */
+static int usbmsc_step_init(int disk_idx)
+{
+    struct usbmsc_init_state *st = &msc_pending[disk_idx];
+    struct xhci_usb_dev *dev = st->dev;
+    uint8_t cdb[16];
+    int rc;
+
+    if (st->stage == MSC_INIT_NONE || dev == NULL || dev->slot_id == 0U) {
+        memset(st, 0, sizeof(*st));
+        return 0;
+    }
+
+    if (st->stage == MSC_INIT_INQUIRY) {
+        uint8_t inq[36];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x12;
+        cdb[4] = 36;
+        rc = usbmsc_bot_cmd(dev, cdb, 6, TRUE, inq, 36);
+        if (rc == 0) {
+            memcpy(st->info.vendor, &inq[8], 8);
+            st->info.vendor[8] = '\0';
+            memcpy(st->info.product, &inq[16], 16);
+            st->info.product[16] = '\0';
+            st->xport_errs = 0U;
+            st->retries    = 0U;
+            st->stage      = MSC_INIT_TUR;
+            return 1;
+        }
+        st->retries++;
+        if (rc == -2) {
+            st->xport_errs = 0U;
+            usbmsc_request_sense(dev);
+        } else {
+            st->xport_errs++;
+        }
+        if (st->xport_errs >= 8U) {
+            kprintf("[XHCI-MSC] slot=%u unresponsive during INQUIRY, giving up\n",
+                    (uint32_t)dev->slot_id);
+            memset(st, 0, sizeof(*st));
+            return 0;
+        }
+        if (st->retries >= 5U) {
+            st->retries = 0U;
+            st->stage   = MSC_INIT_TUR;
+        }
+        st->next_tick = pit_get_ticks() + ((rc == -1) ? 250U : 50U);
+        return 0;
+    }
+
+    if (st->stage == MSC_INIT_TUR) {
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x00;
+        rc = usbmsc_bot_cmd(dev, cdb, 6, FALSE, NULL, 0);
+        if (rc == 0) {
+            st->xport_errs = 0U;
+            st->retries    = 0U;
+            st->stage      = MSC_INIT_READ_CAP;
+            return 1;
+        }
+        st->retries++;
+        if (rc == -2) {
+            st->xport_errs = 0U;
+            usbmsc_request_sense(dev);
+        } else {
+            st->xport_errs++;
+        }
+        if (st->xport_errs >= 8U) {
+            kprintf("[XHCI-MSC] slot=%u unresponsive during TEST UNIT READY, giving up\n",
+                    (uint32_t)dev->slot_id);
+            memset(st, 0, sizeof(*st));
+            return 0;
+        }
+        if (st->retries >= 30U) {
+            st->retries = 0U;
+            st->stage   = MSC_INIT_READ_CAP;
+        }
+        st->next_tick = pit_get_ticks() + ((rc == -1) ? 250U : 100U);
+        return 0;
+    }
+
+    if (st->stage == MSC_INIT_READ_CAP) {
+        uint8_t cap[8];
+        memset(cdb, 0, sizeof(cdb));
+        cdb[0] = 0x25;
+        rc = usbmsc_bot_cmd(dev, cdb, 10, TRUE, cap, 8);
+        if (rc == 0) {
+            uint32_t last_lba = ((uint32_t)cap[0] << 24) |
+                                ((uint32_t)cap[1] << 16) |
+                                ((uint32_t)cap[2] << 8)  |
+                                (uint32_t)cap[3];
+            uint32_t blk_sz   = ((uint32_t)cap[4] << 24) |
+                                ((uint32_t)cap[5] << 16) |
+                                ((uint32_t)cap[6] << 8)  |
+                                (uint32_t)cap[7];
+            st->info.present     = TRUE;
+            st->info.slot_id     = dev->slot_id;
+            st->info.block_count = last_lba + 1U;
+            st->info.block_size  = (blk_sz > 0) ? blk_sz : 512U;
+
+            msc_devs[disk_idx]  = dev;
+            msc_infos[disk_idx] = st->info;
+            num_msc_devs++;
+
+            kprintf("[XHCI-MSC] USB Mass Storage slot=%u (/dev/sd%c) vendor=\"%s\" product=\"%s\" blocks=%u (%u B/blk)\n",
+                    (uint32_t)dev->slot_id, (char)('a' + disk_idx),
+                    st->info.vendor, st->info.product,
+                    st->info.block_count, st->info.block_size);
+            memset(st, 0, sizeof(*st));
+            return 2;
+        }
+        st->retries++;
+        if (rc == -2) {
+            st->xport_errs = 0U;
+            usbmsc_request_sense(dev);
+        } else {
+            st->xport_errs++;
+        }
+        if (st->xport_errs >= 8U || st->retries >= 6U) {
+            kprintf("[XHCI-MSC] slot=%u READ CAPACITY failed, giving up\n",
+                    (uint32_t)dev->slot_id);
+            memset(st, 0, sizeof(*st));
+            return 0;
+        }
+        st->next_tick = pit_get_ticks() + ((rc == -1) ? 250U : 100U);
+        return 0;
+    }
+
+    memset(st, 0, sizeof(*st));
+    return 0;
+}
+
+void usbmsc_poll_init(void)
+{
+    int i;
+    uint32_t now = pit_get_ticks();
+
+    for (i = 0; i < XHCI_MAX_MSC_DEVS; i++) {
+        if (msc_pending[i].stage == MSC_INIT_NONE) {
+            continue;
+        }
+        if ((int32_t)(now - msc_pending[i].next_tick) < 0) {
+            continue;
+        }
+        while (usbmsc_step_init(i) == 1) {
+            /* Advance immediately while stages succeed cleanly */
+        }
+        break; /* At most one pending disk per poll so input stays responsive */
+    }
+}
+
+void usbmsc_init_device(struct xhci_usb_dev *dev)
+{
     uint8_t max_lun = 0;
-    struct xhci_msc_info info;
-    int retry;
     int disk_idx = -1;
     int i;
 
@@ -132,7 +321,7 @@ void usbmsc_init_device(struct xhci_usb_dev *dev)
             (uint32_t)dev->bulk_in_dci, (uint32_t)dev->bulk_out_dci);
 
     for (i = 0; i < XHCI_MAX_MSC_DEVS; i++) {
-        if (!msc_infos[i].present) {
+        if (!msc_infos[i].present && msc_pending[i].stage == MSC_INIT_NONE) {
             disk_idx = i;
             break;
         }
@@ -149,75 +338,26 @@ void usbmsc_init_device(struct xhci_usb_dev *dev)
         return;
     }
 
-    memset(&info, 0, sizeof(info));
-
     pit_mdelay(10U);
     /* Query GET_MAX_LUN (optional class request 0xFE; some drives expect it after SET_CONFIGURATION) */
     (void)xhci_control_transfer(dev, 0xA1U, 0xFEU, 0, dev->iface_num, 1U, &max_lun);
 
-    for (retry = 0; retry < 3; retry++) {
-        memset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x12;
-        cdb[4] = 36;
-        if (usbmsc_bot_cmd(dev, cdb, 6, TRUE, inq, 36) == 0) {
-            memcpy(info.vendor, &inq[8], 8);
-            info.vendor[8] = '\0';
-            memcpy(info.product, &inq[16], 16);
-            info.product[16] = '\0';
-            break;
+    memset(&msc_pending[disk_idx], 0, sizeof(msc_pending[disk_idx]));
+    msc_pending[disk_idx].dev   = dev;
+    msc_pending[disk_idx].stage = MSC_INIT_INQUIRY;
+
+    if (xhci_in_boot_init()) {
+        /* Boot-time init: complete synchronously so /dev/sda and /mnt are ready before init */
+        while (msc_pending[disk_idx].stage != MSC_INIT_NONE) {
+            int step_rc = usbmsc_step_init(disk_idx);
+            if (step_rc == 0 && msc_pending[disk_idx].stage != MSC_INIT_NONE) {
+                pit_mdelay(20U);
+            }
         }
-        memset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x03;
-        cdb[4] = 18;
-        (void)usbmsc_bot_cmd(dev, cdb, 6, TRUE, sense, 18);
-        pit_mdelay(10U);
-    }
-
-    for (retry = 0; retry < 30; retry++) {
-        memset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x00;
-        if (usbmsc_bot_cmd(dev, cdb, 6, FALSE, NULL, 0) == 0) {
-            break;
+    } else {
+        /* Runtime hotplug: fast-path immediate completion, defer retries to usbmsc_poll_init() */
+        while (usbmsc_step_init(disk_idx) == 1) {
         }
-        memset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x03;
-        cdb[4] = 18;
-        (void)usbmsc_bot_cmd(dev, cdb, 6, TRUE, sense, 18);
-        pit_mdelay(20U);
-    }
-
-    for (retry = 0; retry < 5; retry++) {
-        memset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x25;
-        if (usbmsc_bot_cmd(dev, cdb, 10, TRUE, cap, 8) == 0) {
-            uint32_t last_lba = ((uint32_t)cap[0] << 24) |
-                                ((uint32_t)cap[1] << 16) |
-                                ((uint32_t)cap[2] << 8)  |
-                                (uint32_t)cap[3];
-            uint32_t blk_sz   = ((uint32_t)cap[4] << 24) |
-                                ((uint32_t)cap[5] << 16) |
-                                ((uint32_t)cap[6] << 8)  |
-                                (uint32_t)cap[7];
-            info.present     = TRUE;
-            info.slot_id     = dev->slot_id;
-            info.block_count = last_lba + 1U;
-            info.block_size  = (blk_sz > 0) ? blk_sz : 512U;
-
-            msc_devs[disk_idx]  = dev;
-            msc_infos[disk_idx] = info;
-            num_msc_devs++;
-
-            kprintf("[XHCI-MSC] USB Mass Storage slot=%u (/dev/sd%c) vendor=\"%s\" product=\"%s\" blocks=%u (%u B/blk)\n",
-                    (uint32_t)dev->slot_id, (char)('a' + disk_idx),
-                    info.vendor, info.product,
-                    info.block_count, info.block_size);
-            break;
-        }
-        memset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x03;
-        cdb[4] = 18;
-        (void)usbmsc_bot_cmd(dev, cdb, 6, TRUE, sense, 18);
-        pit_mdelay(20U);
     }
 }
 
@@ -226,6 +366,9 @@ void usbmsc_remove_device(struct xhci_usb_dev *dev)
     int i;
 
     for (i = 0; i < XHCI_MAX_MSC_DEVS; i++) {
+        if (msc_pending[i].dev == dev) {
+            memset(&msc_pending[i], 0, sizeof(msc_pending[i]));
+        }
         if (msc_devs[i] == dev && msc_infos[i].present) {
             kprintf("[XHCI-MSC] USB Mass Storage disconnected slot=%u (/dev/sd%c)\n",
                     (uint32_t)dev->slot_id, (char)('a' + i));
@@ -242,7 +385,6 @@ void usbmsc_remove_device(struct xhci_usb_dev *dev)
 int32_t xhci_msc_read_sector_idx(int disk_idx, uint32_t lba, uint8_t *buf512)
 {
     uint8_t cdb[16];
-    uint8_t sense[18];
     struct xhci_usb_dev *dev;
     int retry;
 
@@ -258,6 +400,7 @@ int32_t xhci_msc_read_sector_idx(int disk_idx, uint32_t lba, uint8_t *buf512)
     }
 
     for (retry = 0; retry < 3; retry++) {
+        int rc;
         memset(cdb, 0, sizeof(cdb));
         cdb[0] = 0x28;
         cdb[2] = (uint8_t)((lba >> 24) & 0xFFU);
@@ -267,13 +410,13 @@ int32_t xhci_msc_read_sector_idx(int disk_idx, uint32_t lba, uint8_t *buf512)
         cdb[7] = 0x00;
         cdb[8] = 0x01;
 
-        if (usbmsc_bot_cmd(dev, cdb, 10, TRUE, buf512, 512) == 0) {
+        rc = usbmsc_bot_cmd(dev, cdb, 10, TRUE, buf512, 512);
+        if (rc == 0) {
             return 512;
         }
-        memset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x03;
-        cdb[4] = 18;
-        (void)usbmsc_bot_cmd(dev, cdb, 6, TRUE, sense, 18);
+        if (rc == -2) {
+            usbmsc_request_sense(dev);
+        }
         pit_mdelay(5U);
     }
     return -1;
@@ -282,7 +425,6 @@ int32_t xhci_msc_read_sector_idx(int disk_idx, uint32_t lba, uint8_t *buf512)
 int32_t xhci_msc_write_sector_idx(int disk_idx, uint32_t lba, const uint8_t *buf512)
 {
     uint8_t cdb[16];
-    uint8_t sense[18];
     uint8_t tmp[512];
     struct xhci_usb_dev *dev;
     int retry;
@@ -300,6 +442,7 @@ int32_t xhci_msc_write_sector_idx(int disk_idx, uint32_t lba, const uint8_t *buf
     memcpy(tmp, buf512, 512);
 
     for (retry = 0; retry < 3; retry++) {
+        int rc;
         memset(cdb, 0, sizeof(cdb));
         cdb[0] = 0x2A;
         cdb[2] = (uint8_t)((lba >> 24) & 0xFFU);
@@ -309,13 +452,13 @@ int32_t xhci_msc_write_sector_idx(int disk_idx, uint32_t lba, const uint8_t *buf
         cdb[7] = 0x00;
         cdb[8] = 0x01;
 
-        if (usbmsc_bot_cmd(dev, cdb, 10, FALSE, tmp, 512) == 0) {
+        rc = usbmsc_bot_cmd(dev, cdb, 10, FALSE, tmp, 512);
+        if (rc == 0) {
             return 512;
         }
-        memset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x03;
-        cdb[4] = 18;
-        (void)usbmsc_bot_cmd(dev, cdb, 6, TRUE, sense, 18);
+        if (rc == -2) {
+            usbmsc_request_sense(dev);
+        }
         pit_mdelay(5U);
     }
     return -1;
@@ -330,7 +473,9 @@ int32_t xhci_msc_read_bytes_idx(int disk_idx, uint32_t offset, uint32_t size, ui
     if (disk_idx < 0 || disk_idx >= XHCI_MAX_MSC_DEVS || !msc_infos[disk_idx].present) {
         return -1;
     }
-    total_disk_bytes = msc_infos[disk_idx].block_count * 512U;
+    total_disk_bytes = (msc_infos[disk_idx].block_count >= 0x00800000U)
+                           ? 0xFFFFFFFFU
+                           : (msc_infos[disk_idx].block_count * 512U);
     if (offset >= total_disk_bytes) {
         return 0;
     }
@@ -365,7 +510,9 @@ int32_t xhci_msc_write_bytes_idx(int disk_idx, uint32_t offset, uint32_t size, c
     if (disk_idx < 0 || disk_idx >= XHCI_MAX_MSC_DEVS || !msc_infos[disk_idx].present) {
         return -1;
     }
-    total_disk_bytes = msc_infos[disk_idx].block_count * 512U;
+    total_disk_bytes = (msc_infos[disk_idx].block_count >= 0x00800000U)
+                           ? 0xFFFFFFFFU
+                           : (msc_infos[disk_idx].block_count * 512U);
     if (offset >= total_disk_bytes) {
         return 0;
     }
