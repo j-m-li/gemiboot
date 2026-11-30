@@ -31,8 +31,10 @@
 #define EHCI_CMD_ITC_8      (8UL << 16)
 
 /* EHCI USBSTS bits */
+#define EHCI_STS_HSE        (1UL << 4)
 #define EHCI_STS_IAA        (1UL << 5)
 #define EHCI_STS_HCHALTED   (1UL << 12)
+#define EHCI_STS_ASS        (1UL << 15)
 
 /* EHCI PORTSC bits */
 #define EHCI_PORT_CCS       (1UL << 0)
@@ -57,13 +59,17 @@
 
 #define EHCI_ASYNC_SLOTS    4U
 
+/* 64-bit compatible Queue Element Transfer Descriptor (64B stride for AC64=1 & AC64=0) */
 struct ehci_qtd {
     volatile uint32_t next_qtd;
     volatile uint32_t alt_qtd;
     volatile uint32_t token;
     volatile uint32_t buf[5];
+    volatile uint32_t ext_buf[5];
+    uint32_t          pad[3];
 };
 
+/* 64-bit compatible Queue Head (128B stride including Appendix B ext_buf[5]) */
 struct ehci_qh {
     volatile uint32_t horiz_link;
     volatile uint32_t ep_chars;
@@ -73,7 +79,8 @@ struct ehci_qh {
     volatile uint32_t alt_qtd;
     volatile uint32_t token;
     volatile uint32_t buf[5];
-    uint32_t          pad[4];
+    volatile uint32_t ext_buf[5];
+    uint32_t          pad[15];
 };
 
 struct ehci_async_slot {
@@ -128,6 +135,9 @@ static void ehci_qtd_set_buf(struct ehci_qtd *qtd, const void *buf, uint32_t len
     uint32_t page = addr & ~0xFFFUL;
     uint32_t i;
 
+    for (i = 0; i < 5U; i++) {
+        qtd->ext_buf[i] = 0U;
+    }
     if (len == 0U || buf == NULL) {
         for (i = 0; i < 5U; i++) {
             qtd->buf[i] = 0U;
@@ -165,8 +175,8 @@ static void ehci_setup_qh_ep(struct ehci_qh *qh, const struct xhci_usb_dev *dev,
     if (is_ctrl && eps != 2U) {
         chars |= (1UL << 27); /* Control Endpoint Flag for FS/LS split transactions */
     }
-    if (!is_int) {
-        chars |= (4UL << 28); /* NAK reload count */
+    if (!is_int && eps == 2U) {
+        chars |= (8UL << 28); /* NAK reload count (High-Speed async only) */
     }
 
     caps = (1UL << 30); /* Mult = 1 */
@@ -187,8 +197,13 @@ static void ehci_setup_qh_ep(struct ehci_qh *qh, const struct xhci_usb_dev *dev,
 
 static void ehci_async_doorbell(struct ehci_hc *hc)
 {
+    uint32_t sts = ehci_op_read32(hc, EHCI_USBSTS);
     uint32_t cmd = ehci_op_read32(hc, EHCI_USBCMD);
     int wait;
+
+    if ((sts & EHCI_STS_HCHALTED) != 0UL || (sts & EHCI_STS_ASS) == 0UL) {
+        return;
+    }
 
     ehci_op_write32(hc, EHCI_USBSTS, EHCI_STS_IAA);
     ehci_op_write32(hc, EHCI_USBCMD, cmd | EHCI_CMD_IAAD);
@@ -230,25 +245,37 @@ static void ehci_async_unlink_qh(struct ehci_hc *hc, struct ehci_qh *qh)
     }
 }
 
-static int ehci_run_sync_qh(struct ehci_hc *hc, uint32_t num_qtds, uint32_t *out_final_token)
+static int ehci_run_sync_qh(struct ehci_hc *hc, uint32_t num_qtds,
+                            uint32_t timeout_ms, uint32_t *out_final_token)
 {
-    int timeout = 40000;
+    uint32_t polls = timeout_ms * 20U; /* 50 us per poll */
+    uint32_t spin = 64U;
     uint32_t i;
     uint32_t err_tok = 0U;
+    bool_t hse = FALSE;
 
     hc->sync_qh->cur_qtd  = 0U;
     hc->sync_qh->next_qtd = (uint32_t)(uintptr_t)&hc->sync_qtds[0];
     hc->sync_qh->alt_qtd  = 1U;
     hc->sync_qh->token    = 0U;
     for (i = 0; i < 5U; i++) {
-        hc->sync_qh->buf[i] = 0U;
+        hc->sync_qh->buf[i]     = 0U;
+        hc->sync_qh->ext_buf[i] = 0U;
     }
 
     ehci_async_link_qh(hc, hc->sync_qh);
 
-    while (timeout > 0) {
+    while (polls > 0U) {
         uint32_t qh_tok = hc->sync_qh->token;
         uint32_t last_tok = hc->sync_qtds[num_qtds - 1U].token;
+        uint32_t sts = ehci_op_read32(hc, EHCI_USBSTS);
+
+        if ((sts & EHCI_STS_HSE) != 0UL) {
+            ehci_op_write32(hc, EHCI_USBSTS, EHCI_STS_HSE);
+            hse = TRUE;
+            err_tok = qh_tok;
+            break;
+        }
         if ((qh_tok & EHCI_QTD_HALTED) != 0UL) {
             err_tok = qh_tok;
             break;
@@ -256,18 +283,20 @@ static int ehci_run_sync_qh(struct ehci_hc *hc, uint32_t num_qtds, uint32_t *out
         if ((last_tok & EHCI_QTD_ACTIVE) == 0UL) {
             break;
         }
-        cpu_pause();
-        if ((timeout & 0x1FU) == 0) {
-            pit_udelay(25U);
+        if (spin > 0U) {
+            cpu_pause();
+            spin--;
+        } else {
+            pit_udelay(50U);
+            polls--;
         }
-        timeout--;
     }
+
+    ehci_async_unlink_qh(hc, hc->sync_qh);
 
     if (out_final_token != NULL) {
         *out_final_token = hc->sync_qh->token;
     }
-
-    ehci_async_unlink_qh(hc, hc->sync_qh);
 
     for (i = 0; i < num_qtds; i++) {
         uint32_t tok = hc->sync_qtds[i].token;
@@ -276,18 +305,23 @@ static int ehci_run_sync_qh(struct ehci_hc *hc, uint32_t num_qtds, uint32_t *out
             break;
         }
         if ((tok & EHCI_QTD_ACTIVE) != 0UL) {
-            if (timeout <= 0) {
+            if (polls == 0U) {
                 err_tok = EHCI_QTD_ACTIVE;
             }
             break;
         }
     }
 
+    if (hse) {
+        kprintf("[EHCI] HC #%u Host System Error during sync transfer (qh_tok=0x%08x)\n",
+                (uint32_t)hc->hc_idx, err_tok);
+        return -1;
+    }
     if ((err_tok & EHCI_QTD_HALTED) != 0UL && (err_tok & 0x3CUL) == 0UL) {
         /* Halted without DataBuf/Babble/XactErr => STALL */
         return -2;
     }
-    if (err_tok != 0UL || timeout <= 0) {
+    if (err_tok != 0UL || polls == 0U) {
         return -1;
     }
     return 0;
@@ -360,7 +394,7 @@ int ehci_control_transfer(struct xhci_usb_dev *dev,
 
     ehci_setup_qh_ep(hc->sync_qh, dev, 0U, mps, TRUE, FALSE);
 
-    rc = ehci_run_sync_qh(hc, idx, NULL);
+    rc = ehci_run_sync_qh(hc, idx, 250U, NULL);
     if (rc < 0) {
         return -1;
     }
@@ -431,7 +465,7 @@ int ehci_bulk_transfer(struct xhci_usb_dev *dev, bool_t is_in,
                                     (chunk << 16);
         ehci_qtd_set_buf(&hc->sync_qtds[0], p, chunk);
 
-        rc = ehci_run_sync_qh(hc, 1U, &final_tok);
+        rc = ehci_run_sync_qh(hc, 1U, 600U, &final_tok);
         *toggle_ptr = (uint8_t)((final_tok >> 31) & 1UL);
 
         if (rc == -2) {
@@ -528,7 +562,8 @@ static void ehci_submit_async_in(struct xhci_usb_dev *dev, bool_t is_bulk,
     slot->qh->alt_qtd  = 1U;
     slot->qh->token    = 0U;
     for (i = 0; i < 5U; i++) {
-        slot->qh->buf[i] = 0U;
+        slot->qh->buf[i]     = 0U;
+        slot->qh->ext_buf[i] = 0U;
     }
 
     slot->ep_dci    = dci;
@@ -581,27 +616,16 @@ void ehci_release_device(struct xhci_usb_dev *dev)
     dev->async_bulk_active = FALSE;
 }
 
-static void ehci_enumerate_port(struct ehci_hc *hc, uint32_t port_idx)
+static uint32_t ehci_reset_port(struct ehci_hc *hc, uint32_t port_off)
 {
-    uint32_t port_off = EHCI_PORTSC_BASE + (port_idx * 4U);
     uint32_t st = ehci_op_read32(hc, port_off);
     int wait;
-
-    if ((st & EHCI_PORT_CCS) == 0UL || (st & EHCI_PORT_OWNER) != 0UL) {
-        return;
-    }
-
-    /* LineStatus == 1 (K-state) indicates Low-Speed device: hand off to companion UHCI/OHCI */
-    if (((st >> 10) & 3UL) == 1UL) {
-        ehci_op_write32(hc, port_off, (st & ~EHCI_PORT_RW1C) | EHCI_PORT_OWNER);
-        return;
-    }
 
     /* Assert Port Reset (PR=1, PE=0) for 50 ms */
     ehci_op_write32(hc, port_off, ((st & ~EHCI_PORT_RW1C) & ~EHCI_PORT_PE) | EHCI_PORT_PR);
     pit_mdelay(50U);
 
-    /* Deassert Port Reset */
+    /* Deassert Port Reset and wait for hardware reset + chirp completion */
     st = ehci_op_read32(hc, port_off);
     ehci_op_write32(hc, port_off, (st & ~EHCI_PORT_RW1C) & ~EHCI_PORT_PR);
     for (wait = 0; wait < 100; wait++) {
@@ -613,7 +637,25 @@ static void ehci_enumerate_port(struct ehci_hc *hc, uint32_t port_idx)
     }
     pit_mdelay(20U);
 
-    st = ehci_op_read32(hc, port_off);
+    return ehci_op_read32(hc, port_off);
+}
+
+static void ehci_enumerate_port(struct ehci_hc *hc, uint32_t port_idx)
+{
+    uint32_t port_off = EHCI_PORTSC_BASE + (port_idx * 4U);
+    uint32_t st = ehci_op_read32(hc, port_off);
+
+    if ((st & EHCI_PORT_CCS) == 0UL || (st & EHCI_PORT_OWNER) != 0UL) {
+        return;
+    }
+
+    /* LineStatus == 1 (K-state) indicates Low-Speed device: hand off to companion UHCI/OHCI */
+    if (((st >> 10) & 3UL) == 1UL) {
+        ehci_op_write32(hc, port_off, (st & ~EHCI_PORT_RW1C) | EHCI_PORT_OWNER);
+        return;
+    }
+
+    st = ehci_reset_port(hc, port_off);
     if ((st & EHCI_PORT_CCS) == 0UL) {
         return;
     }
@@ -627,10 +669,22 @@ static void ehci_enumerate_port(struct ehci_hc *hc, uint32_t port_idx)
     /* Clear CSC / PEC */
     ehci_op_write32(hc, port_off, (st & ~EHCI_PORT_RW1C) | EHCI_PORT_CSC | EHCI_PORT_PEC);
 
-    /* High-Speed (480 Mb/s, speed = 3U) */
-    (void)usb_core_enumerate_device(USB_HCI_EHCI, hc->hc_idx,
-                                    (uint8_t)(port_idx + 1U), 0U, 0U,
-                                    3U, 0U, 0U);
+    /* High-Speed (480 Mb/s, speed = 3U); retry reset once if initial enumeration fails */
+    if (usb_core_enumerate_device(USB_HCI_EHCI, hc->hc_idx,
+                                  (uint8_t)(port_idx + 1U), 0U, 0U,
+                                  3U, 0U, 0U) < 0) {
+        pit_mdelay(50U);
+        st = ehci_reset_port(hc, port_off);
+        if ((st & EHCI_PORT_CCS) != 0UL && (st & EHCI_PORT_PE) != 0UL) {
+            ehci_op_write32(hc, port_off, (st & ~EHCI_PORT_RW1C) | EHCI_PORT_CSC | EHCI_PORT_PEC);
+            if (usb_core_enumerate_device(USB_HCI_EHCI, hc->hc_idx,
+                                          (uint8_t)(port_idx + 1U), 0U, 0U,
+                                          3U, 0U, 0U) < 0) {
+                kprintf("[EHCI] HC #%u port %u enumeration failed (PORTSC=0x%08x)\n",
+                        (uint32_t)hc->hc_idx, port_idx + 1U, st);
+            }
+        }
+    }
 }
 
 void ehci_poll(void)
@@ -722,8 +776,11 @@ void ehci_poll(void)
                     }
                 } else if ((hc->port_conn_mask & bit) == 0U && xhci_has_free_slot()) {
                     hc->port_conn_mask |= bit;
-                    pit_mdelay(30U);
+                    pit_mdelay(100U); /* USB 2.0 T_ATTDB attach debounce */
                     ehci_enumerate_port(hc, p);
+                    if ((ehci_op_read32(hc, port_off) & EHCI_PORT_OWNER) != 0UL) {
+                        hc->port_conn_mask &= ~bit;
+                    }
                 }
             }
         }
@@ -747,7 +804,7 @@ static void ehci_bios_handoff(const struct pci_device *pci_dev, uint32_t hccpara
             if ((reg & (1UL << 16)) != 0UL) {
                 int wait;
                 pci_write32(pci_dev->bus, pci_dev->slot, pci_dev->func, eecp, reg | (1UL << 24));
-                for (wait = 0; wait < 500; wait++) {
+                for (wait = 0; wait < 1000; wait++) {
                     reg = pci_read32(pci_dev->bus, pci_dev->slot, pci_dev->func, eecp);
                     if ((reg & (1UL << 16)) == 0UL) {
                         break;
@@ -759,8 +816,9 @@ static void ehci_bios_handoff(const struct pci_device *pci_dev, uint32_t hccpara
                                 (reg & ~(1UL << 16)) | (1UL << 24));
                 }
             }
-            /* Disable Legacy SMIs in USBLEGCTLSTS */
-            pci_write32(pci_dev->bus, pci_dev->slot, pci_dev->func, (uint8_t)(eecp + 4U), 0UL);
+            /* Disable Legacy SMIs and clear RW1C SMI status bits (29..31) in USBLEGCTLSTS */
+            pci_write32(pci_dev->bus, pci_dev->slot, pci_dev->func,
+                        (uint8_t)(eecp + 4U), 0xE0000000UL);
             break;
         }
         eecp = next;
@@ -777,6 +835,8 @@ static int ehci_init_one(const struct pci_device *pci_dev, uint8_t hc_idx)
     uint32_t hccparams;
     uint32_t cmd;
     uint32_t i;
+    bool_t   ac64;
+    bool_t   any_conn = FALSE;
 
     if (pci_dev->bar0_mmio == 0UL) {
         return -1;
@@ -796,6 +856,7 @@ static int ehci_init_one(const struct pci_device *pci_dev, uint8_t hc_idx)
     hccparams     = ehci_cap_read32(hc, 0x08U);
     hc->num_ports = hcsparams & 0x0FU;
     hc->has_ppc   = ((hcsparams & (1UL << 4)) != 0UL) ? TRUE : FALSE;
+    ac64          = ((hccparams & 1UL) != 0UL) ? TRUE : FALSE;
 
     ehci_bios_handoff(pci_dev, hccparams);
 
@@ -811,21 +872,23 @@ static int ehci_init_one(const struct pci_device *pci_dev, uint8_t hc_idx)
 
     /* Reset controller */
     ehci_op_write32(hc, EHCI_USBCMD, EHCI_CMD_HCRESET);
-    for (i = 0; i < 200U; i++) {
+    for (i = 0; i < 250U; i++) {
         if ((ehci_op_read32(hc, EHCI_USBCMD) & EHCI_CMD_HCRESET) == 0UL) {
             break;
         }
         pit_mdelay(1U);
     }
 
-    ehci_op_write32(hc, EHCI_CTRLDSSEGMENT, 0UL);
+    if (ac64) {
+        ehci_op_write32(hc, EHCI_CTRLDSSEGMENT, 0UL);
+    }
     ehci_op_write32(hc, EHCI_USBINTR, 0UL);
     ehci_op_write32(hc, EHCI_USBSTS, 0x3FUL);
 
     hc->periodic_list = (uint32_t *)xhci_dma_alloc(4096U, 4096U);
     hc->async_head_qh = (struct ehci_qh *)xhci_dma_alloc(sizeof(struct ehci_qh), 64U);
     hc->sync_qh       = (struct ehci_qh *)xhci_dma_alloc(sizeof(struct ehci_qh), 64U);
-    hc->sync_qtds     = (struct ehci_qtd *)xhci_dma_alloc(4U * sizeof(struct ehci_qtd), 32U);
+    hc->sync_qtds     = (struct ehci_qtd *)xhci_dma_alloc(4U * sizeof(struct ehci_qtd), 64U);
     hc->setup_buf     = (uint8_t *)xhci_dma_alloc(64U, 32U);
     hc->sync_data_buf = (uint8_t *)xhci_dma_alloc(1024U, 64U);
     if (hc->periodic_list == NULL || hc->async_head_qh == NULL || hc->sync_qh == NULL ||
@@ -845,7 +908,7 @@ static int ehci_init_one(const struct pci_device *pci_dev, uint8_t hc_idx)
     for (i = 0; i < EHCI_ASYNC_SLOTS; i++) {
         hc->async_slots[i].is_bulk = (i == EHCI_ASYNC_SLOTS - 1U) ? TRUE : FALSE;
         hc->async_slots[i].qh      = (struct ehci_qh *)xhci_dma_alloc(sizeof(struct ehci_qh), 64U);
-        hc->async_slots[i].qtd     = (struct ehci_qtd *)xhci_dma_alloc(sizeof(struct ehci_qtd), 32U);
+        hc->async_slots[i].qtd     = (struct ehci_qtd *)xhci_dma_alloc(sizeof(struct ehci_qtd), 64U);
         if (hc->async_slots[i].qh == NULL || hc->async_slots[i].qtd == NULL) {
             return -1;
         }
@@ -870,7 +933,8 @@ static int ehci_init_one(const struct pci_device *pci_dev, uint8_t hc_idx)
     /* Run controller with Periodic & Async schedules enabled */
     ehci_op_write32(hc, EHCI_USBCMD, EHCI_CMD_ITC_8 | EHCI_CMD_ASE | EHCI_CMD_PSE | EHCI_CMD_RS);
     for (i = 0; i < 100U; i++) {
-        if ((ehci_op_read32(hc, EHCI_USBSTS) & EHCI_STS_HCHALTED) == 0UL) {
+        uint32_t sts = ehci_op_read32(hc, EHCI_USBSTS);
+        if ((sts & EHCI_STS_HCHALTED) == 0UL && (sts & EHCI_STS_ASS) != 0UL) {
             break;
         }
         pit_mdelay(1U);
@@ -886,12 +950,31 @@ static int ehci_init_one(const struct pci_device *pci_dev, uint8_t hc_idx)
             uint32_t st  = ehci_op_read32(hc, off);
             ehci_op_write32(hc, off, (st & ~EHCI_PORT_RW1C) | EHCI_PORT_PP);
         }
-        pit_mdelay(40U);
+        pit_mdelay(50U);
+    }
+
+    /* Poll for physical root ports to power up and assert CCS=1, then wait T_ATTDB debounce */
+    for (i = 0; i < 20U; i++) {
+        uint32_t p;
+        for (p = 0; p < hc->num_ports; p++) {
+            uint32_t st = ehci_op_read32(hc, EHCI_PORTSC_BASE + (p * 4U));
+            if ((st & EHCI_PORT_CCS) != 0UL && (st & EHCI_PORT_OWNER) == 0UL) {
+                any_conn = TRUE;
+                break;
+            }
+        }
+        if (any_conn) {
+            break;
+        }
+        pit_mdelay(10U);
+    }
+    if (any_conn) {
+        pit_mdelay(100U); /* USB 2.0 T_ATTDB attach debounce */
     }
 
     hc->present = TRUE;
-    kprintf("[EHCI] Host controller #%u running (MMIO=0x%08x, ports=%u)\n",
-            (uint32_t)hc_idx, pci_dev->bar0_mmio, hc->num_ports);
+    kprintf("[EHCI] Host controller #%u running (MMIO=0x%08x, ports=%u, ac64=%u)\n",
+            (uint32_t)hc_idx, pci_dev->bar0_mmio, hc->num_ports, ac64 ? 1U : 0U);
 
     for (i = 0; i < hc->num_ports && xhci_has_free_slot(); i++) {
         uint32_t st = ehci_op_read32(hc, EHCI_PORTSC_BASE + (i * 4U));

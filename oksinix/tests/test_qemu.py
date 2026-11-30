@@ -805,6 +805,39 @@ def main():
                 except subprocess.TimeoutExpired:
                     mb_proc.kill()
 
+        # 10. Verify EHCI (USB 2.0) + USB Mass Storage detection and FAT32 mount
+        if os.path.exists(kernel_elf_path):
+            ehci_serial_log = os.path.join(tmpdir, "serial_ehci.log")
+            ehci_cmd = [
+                "qemu-system-i386",
+                "-kernel", kernel_elf_path,
+                "-append", "console=ttyS0",
+                "-vga", "std",
+                "-display", "none",
+                "-device", "ich9-usb-ehci1,id=ehci",
+                "-drive", f"file={usb_disk_path},if=none,format=raw,id=usbdisk",
+                "-device", "usb-storage,bus=ehci.0,port=1,drive=usbdisk",
+                "-serial", f"file:{ehci_serial_log}",
+                "-no-reboot",
+            ]
+            ehci_proc = subprocess.Popen(
+                ehci_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                wait_for_serial(ehci_serial_log, "[EHCI] Host controller #0 running")
+                wait_for_serial(ehci_serial_log, "[XHCI-MSC] USB Mass Storage slot=")
+                wait_for_serial(ehci_serial_log, "[FAT32] Mounted volume \"OKSINIXFAT \" at /mnt")
+                wait_for_serial(ehci_serial_log, "oksinix:/# ")
+                print("[PASS] 11/11 EHCI USB 2.0 controller + Mass Storage (/dev/sda -> /mnt) verified")
+            finally:
+                ehci_proc.terminate()
+                try:
+                    ehci_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    ehci_proc.kill()
+
         print("\nAll QEMU kernel tests PASSED!")
 
 
