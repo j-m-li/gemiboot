@@ -26,6 +26,7 @@ extern int32_t __oksinix_int80(uint32_t nr, uint32_t a1, uint32_t a2,
 #define SYS_waitpid       7U
 #define SYS_execve        11U
 #define SYS_chdir         12U
+#define SYS_lseek         19U
 #define SYS_mount         21U
 #define SYS_kill          37U
 #define SYS_mkdir         39U
@@ -52,6 +53,7 @@ extern int32_t __oksinix_int80(uint32_t nr, uint32_t a1, uint32_t a2,
 #define OKS_CTL_PROTTEST    12U
 #define OKS_CTL_READDIR     13U
 #define OKS_CTL_STAT        14U
+#define OKS_CTL_AUDIO       15U
 
 #define O_RDONLY   0x0000U
 #define O_WRONLY   0x0001U
@@ -142,6 +144,11 @@ static void sys_exit(int code)
 static int sys_chdir(const char *path)
 {
     return (int)__oksinix_int80(SYS_chdir, (uint32_t)path, 0U, 0U, 0U, 0U);
+}
+
+static int32_t sys_lseek(int fd, int32_t offset, uint32_t whence)
+{
+    return __oksinix_int80(SYS_lseek, (uint32_t)fd, (uint32_t)offset, whence, 0U, 0U);
 }
 
 static int sys_getcwd(char *buf, uint32_t len)
@@ -658,6 +665,165 @@ static void cmd_stat(int argc, char **argv)
     }
 }
 
+static uint16_t wav_rd16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t wav_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static int wav_read_exact(int fd, uint8_t *buf, uint32_t len)
+{
+    uint32_t got = 0U;
+    while (got < len) {
+        int32_t n = sys_read(fd, &buf[got], len - got);
+        if (n <= 0) {
+            return -1;
+        }
+        got += (uint32_t)n;
+    }
+    return 0;
+}
+
+static void cmd_play(int argc, char **argv)
+{
+    char path[SH_MAX_PATH];
+    uint8_t hdr[12];
+    uint8_t chunk[8];
+    uint8_t fmt_buf[40];
+    uint8_t pcm_buf[2048];
+    uint16_t audio_fmt = 0U;
+    uint16_t channels = 0U;
+    uint32_t sample_rate = 0U;
+    uint16_t bits_per_sample = 0U;
+    uint32_t data_size = 0U;
+    uint32_t played = 0U;
+    int got_fmt = 0;
+    int got_data = 0;
+    int fd;
+
+    if (argc < 2) {
+        (void)sys_ctl(OKS_CTL_AUDIO, 0U, 0U, 0U);
+        sh_puts("usage: play <file.wav> (8-bit 8000 Hz PCM WAV)\n");
+        return;
+    }
+
+    make_abs_path(argv[1], path, sizeof(path));
+    fd = sys_open(path, O_RDONLY, 0U);
+    if (fd < 0) {
+        sh_puts("play: cannot open ");
+        sh_puts(argv[1]);
+        sh_putc('\n');
+        return;
+    }
+
+    if (wav_read_exact(fd, hdr, 12U) < 0 ||
+        hdr[0] != 'R' || hdr[1] != 'I' || hdr[2] != 'F' || hdr[3] != 'F' ||
+        hdr[8] != 'W' || hdr[9] != 'A' || hdr[10] != 'V' || hdr[11] != 'E') {
+        sh_puts("play: not a RIFF/WAVE file\n");
+        (void)sys_close(fd);
+        return;
+    }
+
+    while (wav_read_exact(fd, chunk, 8U) == 0) {
+        uint32_t csz = wav_rd32(&chunk[4]);
+        if (chunk[0] == 'f' && chunk[1] == 'm' && chunk[2] == 't' && chunk[3] == ' ') {
+            uint32_t to_read = (csz < (uint32_t)sizeof(fmt_buf)) ? csz : (uint32_t)sizeof(fmt_buf);
+            if (csz < 16U || wav_read_exact(fd, fmt_buf, to_read) < 0) {
+                sh_puts("play: invalid fmt chunk\n");
+                (void)sys_close(fd);
+                return;
+            }
+            if (csz > to_read) {
+                (void)sys_lseek(fd, (int32_t)(csz - to_read), 1U);
+            }
+            if ((csz & 1U) != 0U) {
+                (void)sys_lseek(fd, 1, 1U);
+            }
+            audio_fmt       = wav_rd16(&fmt_buf[0]);
+            channels        = wav_rd16(&fmt_buf[2]);
+            sample_rate     = wav_rd32(&fmt_buf[4]);
+            bits_per_sample = wav_rd16(&fmt_buf[14]);
+            got_fmt = 1;
+        } else if (chunk[0] == 'd' && chunk[1] == 'a' && chunk[2] == 't' && chunk[3] == 'a') {
+            data_size = csz;
+            got_data = 1;
+            break;
+        } else {
+            uint32_t skip = csz + (csz & 1U);
+            if (sys_lseek(fd, (int32_t)skip, 1U) < 0) {
+                break;
+            }
+        }
+    }
+
+    if (!got_fmt || !got_data) {
+        sh_puts("play: missing WAV fmt or data chunk\n");
+        (void)sys_close(fd);
+        return;
+    }
+    if (audio_fmt != 1U || bits_per_sample != 8U || sample_rate != 8000U ||
+        (channels != 1U && channels != 2U)) {
+        sh_puts("play: unsupported WAV format (need PCM 8-bit 8000 Hz mono/stereo; got fmt=");
+        sh_print_uint(audio_fmt);
+        sh_puts(" bits=");
+        sh_print_uint(bits_per_sample);
+        sh_puts(" rate=");
+        sh_print_uint(sample_rate);
+        sh_puts(" ch=");
+        sh_print_uint(channels);
+        sh_puts(")\n");
+        (void)sys_close(fd);
+        return;
+    }
+
+    if (sys_ctl(OKS_CTL_AUDIO, 1U, 0U, 0U) < 0) {
+        sh_puts("play: no audio device (HDA / AC'97) detected\n");
+        (void)sys_close(fd);
+        return;
+    }
+
+    sh_puts("Playing ");
+    sh_puts(argv[1]);
+    sh_puts(" (8-bit 8000 Hz ");
+    sh_puts((channels == 2U) ? "stereo, " : "mono, ");
+    sh_print_uint(data_size);
+    sh_puts(" bytes)...\n");
+    sh_flush();
+
+    while (played < data_size) {
+        uint32_t rem = data_size - played;
+        uint32_t req = (rem > (uint32_t)sizeof(pcm_buf)) ? (uint32_t)sizeof(pcm_buf) : rem;
+        int32_t n = sys_read(fd, pcm_buf, req);
+        uint8_t key;
+        if (n <= 0) {
+            break;
+        }
+        if (sys_ctl(OKS_CTL_AUDIO, 2U, (uint32_t)pcm_buf,
+                    ((uint32_t)channels << 24) | ((uint32_t)n & 0x00FFFFFFU)) < 0) {
+            sh_puts("play: audio output error\n");
+            break;
+        }
+        played += (uint32_t)n;
+        if (sys_read(0, &key, 1U) == 1 && (key == 27U || key == 'q' || key == 'Q')) {
+            sh_puts("Stopped.\n");
+            break;
+        }
+    }
+
+    (void)sys_ctl(OKS_CTL_AUDIO, 3U, 0U, 0U);
+    (void)sys_close(fd);
+    sh_puts("Playback complete (");
+    sh_print_uint(played);
+    sh_puts(" bytes).\n");
+}
+
 static void cmd_cd(int argc, char **argv)
 {
     const char *target = (argc > 1) ? argv[1] : "/";
@@ -693,7 +859,9 @@ static void sh_execute_line(char *line)
     }
 
     if (sh_strcmp(argv[0], "help") == 0) {
-        sh_puts("Built-in commands: help ls cd pwd cat cp echo stat mkdir mount umount lsusb net telnet memmap acpi keymap ps kill spawn schedtest prottest uname uptime clear vi paint cc ccia as ld ar shutdown\n");
+        sh_puts("Built-in commands: help ls cd pwd cat cp echo stat mkdir mount umount lsusb net telnet play memmap acpi keymap ps kill spawn schedtest prottest uname uptime clear vi paint cc ccia as ld ar shutdown\n");
+    } else if (sh_strcmp(argv[0], "play") == 0 || sh_strcmp(argv[0], "aplay") == 0) {
+        cmd_play(argc, argv);
     } else if (sh_strcmp(argv[0], "net") == 0) {
         (void)sys_ctl(OKS_CTL_NET, (uint32_t)argc, (uint32_t)argv, 0U);
     } else if (sh_strcmp(argv[0], "telnet") == 0 || sh_strcmp(argv[0], "/bin/telnet") == 0) {

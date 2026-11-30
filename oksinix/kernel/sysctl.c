@@ -13,6 +13,8 @@
 #include "vfs.h"
 #include "fat32.h"
 #include "xhci.h"
+#include "hda.h"
+#include "ac97.h"
 #include "console.h"
 #include "ps2.h"
 #include "string.h"
@@ -614,6 +616,93 @@ int32_t oksinix_ctl_dispatch(uint32_t *pgdir, const char *cwd, uint32_t op,
         out->rdev_major = de.rdev_major;
         out->rdev_minor = de.rdev_minor;
         return 0;
+    }
+
+    case OKS_CTL_AUDIO: {
+        if (a1 == 0U) {
+            if (hda_is_ready()) {
+                struct hda_info hi;
+                hda_get_info(&hi);
+                ctl_puts("Intel HD Audio (/dev/dsp): PCI ");
+                ctl_print_hex8(hi.bus);
+                ctl_putc(':');
+                ctl_print_hex8(hi.slot);
+                ctl_putc('.');
+                ctl_print_uint(hi.func);
+                ctl_puts(" BAR0=");
+                ctl_print_hex32(hi.bar0_mmio);
+                ctl_puts(" codec=");
+                ctl_print_uint(hi.codec_addr);
+                ctl_puts(" id=");
+                ctl_print_hex32(hi.codec_vendor_id);
+                ctl_puts(" DACs=");
+                ctl_print_uint(hi.dac_count);
+                ctl_puts(" Pins=");
+                ctl_print_uint(hi.pin_count);
+                ctl_puts(" frames=");
+                ctl_print_uint(hi.frames_played);
+                ctl_putc('\n');
+                return 0;
+            }
+            if (ac97_is_ready()) {
+                struct ac97_info ai;
+                ac97_get_info(&ai);
+                ctl_puts("Intel AC'97 Audio (/dev/dsp): PCI ");
+                ctl_print_hex8(ai.bus);
+                ctl_putc(':');
+                ctl_print_hex8(ai.slot);
+                ctl_putc('.');
+                ctl_print_uint(ai.func);
+                ctl_puts(" NAM=");
+                ctl_print_hex32(ai.nambar);
+                ctl_puts(" NABM=");
+                ctl_print_hex32(ai.nabmbar);
+                ctl_puts(" codec=");
+                ctl_print_hex32(ai.codec_vendor_id);
+                ctl_puts(" rate=");
+                ctl_print_uint(ai.sample_rate);
+                ctl_puts("Hz frames=");
+                ctl_print_uint(ai.frames_played);
+                ctl_putc('\n');
+                return 0;
+            }
+            ctl_puts("No Intel HDA or AC'97 audio device detected.\n");
+            return -1;
+        }
+        if (!hda_is_ready() && !ac97_is_ready()) {
+            return -1;
+        }
+        if (a1 == 1U) {
+            if (hda_is_ready()) {
+                hda_reset_stream();
+            } else {
+                ac97_reset_stream();
+            }
+            return 0;
+        }
+        if (a1 == 2U) {
+            uint32_t ch  = (a3 >> 24) & 0xFFU;
+            uint32_t len = a3 & 0x00FFFFFFU;
+            if (len == 0U) {
+                return 0;
+            }
+            if (a2 == 0U || len > 16384U || !vm_user_range_ok(pgdir, a2, len, FALSE)) {
+                return CTL_EFAULT;
+            }
+            if (hda_is_ready()) {
+                return hda_write_pcm_u8_8k((const uint8_t *)(uintptr_t)a2, len, (ch == 2U) ? 2U : 1U);
+            }
+            return ac97_write_pcm_u8_8k((const uint8_t *)(uintptr_t)a2, len, (ch == 2U) ? 2U : 1U);
+        }
+        if (a1 == 3U) {
+            if (hda_is_ready()) {
+                hda_drain();
+            } else {
+                ac97_drain();
+            }
+            return 0;
+        }
+        return CTL_EINVAL;
     }
 
     default:

@@ -11,6 +11,8 @@
 #include "ps2.h"
 #include "vga.h"
 #include "xhci.h"
+#include "hda.h"
+#include "ac97.h"
 #include "string.h"
 
 /* /dev/null (1, 3) */
@@ -225,6 +227,37 @@ static int devfs_register_usb_disks(void)
     return changed;
 }
 
+/* /dev/dsp (14, 3) - Intel HDA audio output (8-bit unsigned 8000 Hz mono PCM) */
+static int32_t dev_dsp_read(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buf)
+{
+    (void)node;
+    (void)offset;
+    (void)size;
+    (void)buf;
+    return 0;
+}
+
+static int32_t dev_dsp_write(struct vfs_node *node, uint32_t offset, uint32_t size, const uint8_t *buf)
+{
+    (void)node;
+    (void)offset;
+    if (hda_is_ready()) {
+        if (size == 0U) {
+            hda_drain();
+            return 0;
+        }
+        return hda_write_pcm_u8_8k(buf, size, 1U);
+    }
+    if (ac97_is_ready()) {
+        if (size == 0U) {
+            ac97_drain();
+            return 0;
+        }
+        return ac97_write_pcm_u8_8k(buf, size, 1U);
+    }
+    return -1;
+}
+
 /* /dev/eth0 (10, 200) - xHCI USB Ethernet (RNDIS / CDC-ECM) raw frame interface */
 static int32_t dev_eth0_read(struct vfs_node *node, uint32_t offset, uint32_t size, uint8_t *buf)
 {
@@ -274,6 +307,9 @@ void devfs_init(void)
     (void)vfs_register_chardev("/dev/kbd",     13, 64, dev_kbd_read,     NULL);
     (void)vfs_register_chardev("/dev/mouse",   13, 63, dev_mouse_read,   NULL);
     (void)vfs_register_chardev("/dev/fb0",     29, 0,  dev_fb0_read,     dev_fb0_write);
+    if (hda_is_ready() || ac97_is_ready()) {
+        (void)vfs_register_chardev("/dev/dsp", 14, 3,  dev_dsp_read,     dev_dsp_write);
+    }
 
     fb_node = vfs_lookup("/dev/fb0");
     if (fb_node != NULL) {

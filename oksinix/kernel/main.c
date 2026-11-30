@@ -17,6 +17,8 @@
 #include "pit.h"
 #include "ps2.h"
 #include "xhci.h"
+#include "hda.h"
+#include "ac97.h"
 #include "vga.h"
 #include "console.h"
 #include "vfs.h"
@@ -131,6 +133,8 @@ void kernel_main(uint32_t magic, uint32_t mbi_addr)
     console_refresh();
 
     (void)xhci_init();
+    (void)hda_init();
+    (void)ac97_init();
 
     console_set_status("KERNEL: Mounting VFS & FAT32 filesystems...", 0);
     console_refresh();

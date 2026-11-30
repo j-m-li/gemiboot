@@ -8,7 +8,71 @@
 #include "io.h"
 #include "serial.h"
 
-#define PCI_FALLBACK_MMIO_BASE 0xFE000000UL
+#define PCI_FALLBACK_MMIO_BASE 0xFE400000UL
+
+static uint32_t pci_fallback_slot = 0U;
+
+/* Pick a safe 1 MiB-aligned 32-bit MMIO base inside the host bridge PCI hole on bus 0 */
+static uint32_t pci_pick_bus0_mmio(uint32_t default_addr)
+{
+    uint32_t slot, func;
+    uint32_t max_bar = 0U;
+
+    for (slot = 0; slot < 32U; slot++) {
+        for (func = 0; func < 8U; func++) {
+            uint32_t id = pci_read32(0, (uint8_t)slot, (uint8_t)func, 0x00);
+            uint16_t vendor = (uint16_t)(id & 0xFFFFU);
+            uint32_t hdr, bar_off;
+            uint8_t hdr_type;
+
+            if (vendor == 0xFFFFU || vendor == 0x0000U) {
+                if (func == 0U) {
+                    break;
+                }
+                continue;
+            }
+            hdr = pci_read32(0, (uint8_t)slot, (uint8_t)func, 0x0C);
+            hdr_type = (uint8_t)((hdr >> 16) & 0x7FU);
+            if (hdr_type == 0x00U) {
+                for (bar_off = 0x10U; bar_off <= 0x24U; bar_off += 4U) {
+                    uint32_t bar = pci_read32(0, (uint8_t)slot, (uint8_t)func, (uint8_t)bar_off);
+                    if ((bar & 0x01U) == 0U) {
+                        bool_t is_64 = (((bar >> 1) & 0x03U) == 0x02U) ? TRUE : FALSE;
+                        uint32_t hi = (is_64 && bar_off < 0x24U)
+                                          ? pci_read32(0, (uint8_t)slot, (uint8_t)func, (uint8_t)(bar_off + 4U))
+                                          : 0U;
+                        uint32_t base = bar & ~0x0FUL;
+                        /* Consider non-prefetchable 32-bit PCI MMIO addresses below PCH reserved 0xFD000000 */
+                        if (hi == 0U && base >= 0xC0000000UL && base < 0xFC000000UL) {
+                            if (base > max_bar) {
+                                max_bar = base;
+                            }
+                        }
+                        if (is_64) {
+                            bar_off += 4U;
+                        }
+                    }
+                }
+            }
+            if (func == 0U && ((hdr >> 16) & 0x80U) == 0U) {
+                break;
+            }
+        }
+    }
+
+    if (max_bar != 0U) {
+        uint32_t cand = ((max_bar + 0x00100000UL) & 0xFFF00000UL) + (pci_fallback_slot * 0x00100000UL);
+        if (cand < 0xFC000000UL) {
+            pci_fallback_slot++;
+            return cand;
+        }
+    }
+    {
+        uint32_t cand = default_addr + (pci_fallback_slot * 0x00100000UL);
+        pci_fallback_slot++;
+        return cand;
+    }
+}
 
 static uint32_t pci_make_addr(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset)
 {
@@ -90,8 +154,9 @@ static uint32_t pci_resolve_bridge_mmio(uint8_t target_bus, uint32_t fallback_ad
     return fallback_addr;
 }
 
-int pci_find_class_nth(uint8_t class_code, uint8_t subclass, uint8_t prog_if,
-                       int index, struct pci_device *out)
+static int pci_find_match_nth(uint8_t class_code, uint8_t subclass,
+                              bool_t match_progif, uint8_t prog_if,
+                              int index, struct pci_device *out)
 {
     uint32_t bus, slot, func;
     int match_idx = 0;
@@ -118,7 +183,7 @@ int pci_find_class_nth(uint8_t class_code, uint8_t subclass, uint8_t prog_if,
                 sc = (uint8_t)((class_reg >> 16) & 0xFFU);
                 pi = (uint8_t)((class_reg >> 8) & 0xFFU);
 
-                if (cc == class_code && sc == subclass && pi == prog_if) {
+                if (cc == class_code && sc == subclass && (!match_progif || pi == prog_if)) {
                     if (match_idx == index) {
                         uint32_t bar0 = pci_read32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x10);
                         uint32_t bar4 = pci_read32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x20);
@@ -127,11 +192,12 @@ int pci_find_class_nth(uint8_t class_code, uint8_t subclass, uint8_t prog_if,
                         uint32_t mmio_base = 0;
                         uint16_t io_base   = 0;
 
-                        if (cc == 0x0CU && sc == 0x03U && pi == 0x00U) {
-                            /* UHCI uses I/O Space BAR4 (PCI offset 0x20, bit 0 = 1) */
-                            if ((bar4 & 0x01U) != 0) {
+                        if ((cc == 0x0CU && sc == 0x03U && pi == 0x00U) ||
+                            ((bar0 & 0x01U) != 0U)) {
+                            /* I/O-space PCI device (UHCI BAR4 or AC'97 NAMBAR/NABMBAR BAR0/BAR1) */
+                            if (cc == 0x0CU && sc == 0x03U && pi == 0x00U && (bar4 & 0x01U) != 0U) {
                                 io_base = (uint16_t)(bar4 & 0xFFFCU);
-                            } else if ((bar0 & 0x01U) != 0) {
+                            } else if ((bar0 & 0x01U) != 0U) {
                                 io_base = (uint16_t)(bar0 & 0xFFFCU);
                             }
                             /* Enable PCI I/O Space (bit 0) and Bus Master (bit 2) */
@@ -139,10 +205,12 @@ int pci_find_class_nth(uint8_t class_code, uint8_t subclass, uint8_t prog_if,
                             pci_write32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x04, cmd);
                         } else {
                             bool_t   is_64bit = (((bar0 >> 1) & 0x03U) == 0x02U) ? TRUE : FALSE;
-                            uint32_t fallback = PCI_FALLBACK_MMIO_BASE + ((uint32_t)index * 0x00100000UL);
                             mmio_base = bar0 & ~0x0FUL;
 
                             if (mmio_base == 0) {
+                                uint32_t fallback = (bus == 0)
+                                                        ? pci_pick_bus0_mmio(PCI_FALLBACK_MMIO_BASE)
+                                                        : (PCI_FALLBACK_MMIO_BASE + ((uint32_t)index * 0x00100000UL));
                                 pci_write32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x04, cmd & ~0x0002U);
                                 mmio_base = pci_resolve_bridge_mmio((uint8_t)bus, fallback);
                                 pci_write32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x10,
@@ -154,6 +222,9 @@ int pci_find_class_nth(uint8_t class_code, uint8_t subclass, uint8_t prog_if,
                                 /* Ensure upper 32 bits of 64-bit BAR are 0 for 32-bit protected mode */
                                 uint32_t bar1 = pci_read32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x14);
                                 if (bar1 != 0) {
+                                    uint32_t fallback = (bus == 0)
+                                                            ? pci_pick_bus0_mmio(PCI_FALLBACK_MMIO_BASE)
+                                                            : (PCI_FALLBACK_MMIO_BASE + ((uint32_t)index * 0x00100000UL));
                                     pci_write32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x04, cmd & ~0x0002U);
                                     mmio_base = pci_resolve_bridge_mmio((uint8_t)bus, fallback);
                                     pci_write32((uint8_t)bus, (uint8_t)slot, (uint8_t)func, 0x10,
@@ -180,7 +251,7 @@ int pci_find_class_nth(uint8_t class_code, uint8_t subclass, uint8_t prog_if,
                         out->bar4_io    = io_base;
 
                         if (io_base != 0) {
-                            kprintf("[PCI] Found %02x:%02x.%u vendor=0x%04x device=0x%04x BAR4_IO=0x%04x\n",
+                            kprintf("[PCI] Found %02x:%02x.%u vendor=0x%04x device=0x%04x IO=0x%04x\n",
                                     bus, slot, func,
                                     (uint32_t)out->vendor_id, (uint32_t)out->device_id,
                                     (uint32_t)out->bar4_io);
@@ -208,7 +279,19 @@ int pci_find_class_nth(uint8_t class_code, uint8_t subclass, uint8_t prog_if,
     return -1;
 }
 
+int pci_find_class_nth(uint8_t class_code, uint8_t subclass, uint8_t prog_if,
+                       int index, struct pci_device *out)
+{
+    return pci_find_match_nth(class_code, subclass, TRUE, prog_if, index, out);
+}
+
 int pci_find_class(uint8_t class_code, uint8_t subclass, uint8_t prog_if, struct pci_device *out)
 {
-    return pci_find_class_nth(class_code, subclass, prog_if, 0, out);
+    return pci_find_match_nth(class_code, subclass, TRUE, prog_if, 0, out);
+}
+
+int pci_find_subclass_nth(uint8_t class_code, uint8_t subclass,
+                          int index, struct pci_device *out)
+{
+    return pci_find_match_nth(class_code, subclass, FALSE, 0U, index, out);
 }

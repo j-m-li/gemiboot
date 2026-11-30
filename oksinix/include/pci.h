@@ -31,5 +31,7 @@ void     pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, ui
 int      pci_find_class_nth(uint8_t class_code, uint8_t subclass, uint8_t prog_if,
                             int index, struct pci_device *out);
 int      pci_find_class(uint8_t class_code, uint8_t subclass, uint8_t prog_if, struct pci_device *out);
+int      pci_find_subclass_nth(uint8_t class_code, uint8_t subclass,
+                               int index, struct pci_device *out);
 
 #endif /* OKSINIX_PCI_H */

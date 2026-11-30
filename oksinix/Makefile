@@ -45,6 +45,8 @@ C_SRCS   := arch/x86/gdt.c \
             drivers/usbmsc.c \
             drivers/usbhub.c \
             drivers/usbnet.c \
+            drivers/hda.c \
+            drivers/ac97.c \
             drivers/vga.c \
             drivers/console.c \
             fs/vfs.c \
@@ -219,6 +221,7 @@ disk: $(BOOT_IMG) $(USB_DISK)
 
 run: $(BOOT_IMG) $(USB_DISK)
 	$(QEMU) -drive file=$(BOOT_IMG),format=raw -serial stdio -vga std \
+		-device intel-hda -device hda-duplex \
 		-device qemu-xhci,id=xhci \
 		-device usb-hub,bus=xhci.0,port=1 \
 		-device usb-kbd,bus=xhci.0,port=1.1 \
@@ -230,6 +233,7 @@ run: $(BOOT_IMG) $(USB_DISK)
 
 run-multiboot: $(KERNEL_ELF) $(USB_DISK)
 	$(QEMU) -kernel $(KERNEL_ELF) -serial stdio -vga std \
+		-device intel-hda -device hda-duplex \
 		-device qemu-xhci,id=xhci \
 		-device usb-hub,bus=xhci.0,port=1 \
 		-device usb-kbd,bus=xhci.0,port=1.1 \

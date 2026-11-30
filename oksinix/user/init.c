@@ -9,6 +9,8 @@
 #include "vfs.h"
 #include "fat32.h"
 #include "xhci.h"
+#include "hda.h"
+#include "ac97.h"
 #include "ps2.h"
 #include "console.h"
 #include "serial.h"
@@ -195,6 +197,12 @@ int bin_init_main(int argc, char **argv)
             }
         }
         fd_puts(fd_out, ")\n");
+    }
+
+    if (hda_is_ready()) {
+        fd_puts(fd_out, "[/bin/init] Intel HD Audio active (/dev/dsp, 8-bit 8000Hz WAV via 'play')\n");
+    } else if (ac97_is_ready()) {
+        fd_puts(fd_out, "[/bin/init] Intel AC'97 Audio active (/dev/dsp, 8-bit 8000Hz WAV via 'play')\n");
     }
 
     {

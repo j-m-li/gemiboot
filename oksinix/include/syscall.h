@@ -118,6 +118,7 @@
 #define OKS_CTL_PROTTEST         12U
 #define OKS_CTL_READDIR          13U
 #define OKS_CTL_STAT             14U
+#define OKS_CTL_AUDIO            15U
 
 struct oks_dirent_user {
     char     name[128];

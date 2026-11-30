@@ -171,6 +171,7 @@ $(DISK_IMG): $(MKDISK) $(MBR_BIN) $(VBR_BIN) $(IOSYS_BIN) $(BOOTIA32_EFI) $(BOOT
 	mcopy ./oksinix/user/vi.elf -i build/gemiboot.img ::vi.elf
 	mcopy ./oksinix/user/ld.elf -i build/gemiboot.img ::ld.elf
 	mcopy ./oksinix/user/as.elf -i build/gemiboot.img ::as.elf
+	mcopy ./oksinix/test.wav -i build/gemiboot.img ::test.wav
 	mcopy ./oksinix/user/paint.elf -i build/gemiboot.img ::paint.elf
 	mcopy ./oksinix/user/libc.a -i build/gemiboot.img ::libc.a
 	mcopy -s ./oksinix/user/include -i build/gemiboot.img ::
